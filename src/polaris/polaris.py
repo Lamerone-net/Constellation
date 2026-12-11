@@ -151,6 +151,18 @@ def openssl(*args: str | Path) -> bytes:
         raise ValueError(f"OpenSSL {args[0]} failed. Check the certificate, key, or request.") from exc
 
 
+def certificate_ips(ips: tuple[str, ...]) -> tuple[str, ...]:
+    addresses = {}
+    for ip in ips:
+        address = ipaddress.ip_address(ip)
+        if address.is_unspecified or "%" in ip:
+            raise ValueError("certificate IP must be a specific address without a scope ID")
+        addresses[str(address)] = None
+    if not addresses:
+        raise ValueError("provide at least one certificate IP")
+    return tuple(addresses)
+
+
 class CertificateAuthority:
     def __init__(self, directory: Path) -> None:
         self.cert = directory / "cert.crt"
@@ -181,17 +193,15 @@ class CertificateAuthority:
         options = ["-verify_ip", ip] if ip is not None else []
         openssl("verify", "-purpose", "sslserver", "-no-CApath", "-CAfile", self.cert, *options, cert)
 
-    def sign(self, request: bytes, ip: str) -> bytes:
-        address = ipaddress.ip_address(ip)
-        if address.is_unspecified or "%" in ip:
-            raise ValueError("certificate IP must be a specific address without a scope ID")
+    def sign(self, request: bytes, *ips: str) -> bytes:
+        alternative_names = ",".join(f"IP:{address}" for address in certificate_ips(ips))
         with TemporaryDirectory() as temporary:
             stage = Path(temporary)
             csr, extensions = stage / "node.csr", stage / "extensions.cnf"
             csr.write_bytes(request)
             extensions.write_text(
                 "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n"
-                f"extendedKeyUsage=serverAuth\nsubjectAltName=IP:{address}\n",
+                f"extendedKeyUsage=serverAuth\nsubjectAltName={alternative_names}\n",
                 encoding="ascii",
             )
             return openssl(
@@ -199,14 +209,15 @@ class CertificateAuthority:
                 "-set_serial", "0x" + secrets.token_hex(16), "-days", "365", "-sha256", "-extfile", extensions,
             )
 
-    def setup_polaris(self, ip: str) -> None:
-        ip = str(ipaddress.ip_address(ip))
+    def setup_polaris(self, *ips: str) -> None:
+        addresses = certificate_ips(ips)
         self.initialize()
         cert, key = self.cert.with_name("polaris.crt"), self.key.with_name("polaris.key")
         with locked_path(cert):
             if cert.is_file() and key.is_file():
                 try:
-                    self.verify_server(cert, ip)
+                    for address in addresses:
+                        self.verify_server(cert, address)
                     ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)
                 except (ValueError, ssl.SSLError):
                     pass
@@ -217,7 +228,7 @@ class CertificateAuthority:
                 key_path = key if key.is_file() else staged_key
                 key_args = ("-key", key_path) if key.is_file() else ("-newkey", "rsa:2048", "-nodes", "-keyout", key_path)
                 request = openssl("req", "-new", "-subj", "/CN=Constellation Polaris", *key_args)
-                signed = self.sign(request, ip)
+                signed = self.sign(request, *addresses)
                 if key_path == staged_key:
                     write_atomic(key, staged_key.read_bytes())
                 write_atomic(cert, signed)
@@ -490,7 +501,7 @@ def main() -> None:
     serve.add_argument("--enroll", action="store_true", help="Enable one-time Star enrollment over HTTPS")
 
     tls = commands.add_parser("tls", help="Set up the Polaris certificate authority and HTTPS certificate")
-    tls.add_argument("--ip", required=True, help="IP address to include in the Polaris certificate")
+    tls.add_argument("--ip", action="append", required=True, help="IP address to include in the Polaris certificate (repeatable)")
 
     stars = commands.add_parser("stars", help="Read or update the registry")
     actions = stars.add_subparsers(dest="action", required=True)
@@ -511,7 +522,7 @@ def main() -> None:
         if args.command == "serve":
             start_server(args, registry)
         elif args.command == "tls":
-            CertificateAuthority(DEFAULT_REGISTRY.parent).setup_polaris(args.ip)
+            CertificateAuthority(DEFAULT_REGISTRY.parent).setup_polaris(*args.ip)
         elif args.action == "enroll":
             CertificateAuthority(DEFAULT_REGISTRY.parent).require_keys()
             print(EnrollmentStore(registry).issue_code(args.star_id))

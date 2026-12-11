@@ -35,8 +35,19 @@ class EnrollmentTest(unittest.TestCase):
             subprocess.run(cli + ["tls", "--ip", "127.0.0.1"], check=True)
             ca = central / "cert.crt"
             original_ca = ca.read_bytes()
-            subprocess.run(cli + ["tls", "--ip", "127.0.0.1"], check=True)
+            key = central / "polaris.key"
+            original_key = key.read_bytes()
+            cert = central / "polaris.crt"
+            original_cert = cert.read_bytes()
+            subprocess.run(cli + ["tls", "--ip", "127.0.0.1", "--ip", "127.0.0.2"], check=True)
+            combined_cert = cert.read_bytes()
+            self.assertNotEqual(original_cert, combined_cert)
             self.assertEqual(original_ca, ca.read_bytes())
+            self.assertEqual(original_key, key.read_bytes())
+            for ip in ("127.0.0.1", "127.0.0.2"):
+                subprocess.run(["openssl", "verify", "-CAfile", str(ca), "-verify_ip", ip, str(cert)], check=True)
+            subprocess.run(cli + ["tls", "--ip", "127.0.0.2", "--ip", "127.0.0.1"], check=True)
+            self.assertEqual(combined_cert, cert.read_bytes())
             subprocess.run(cli + ["stars", "set", "node-1", "127.0.0.1"], check=True)
             code = subprocess.check_output(cli + ["stars", "enroll", "node-1"], text=True).strip()
             port = available_port()
@@ -64,6 +75,8 @@ class EnrollmentTest(unittest.TestCase):
                 verify = ["openssl", "verify", "-CAfile", str(ca), "-purpose", "sslserver", "-verify_ip"]
                 subprocess.run(verify + ["127.0.0.1", str(cert)], check=True)
                 mismatch = subprocess.run(verify + ["192.0.2.10", str(cert)], capture_output=True)
+                self.assertNotEqual(0, mismatch.returncode)
+                mismatch = subprocess.run(verify + ["127.0.0.2", str(cert)], capture_output=True)
                 self.assertNotEqual(0, mismatch.returncode)
                 ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)
 

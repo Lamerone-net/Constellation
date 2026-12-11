@@ -22,6 +22,14 @@ The installer keeps the executable Python file and all component configuration i
 
 During Polaris setup, accept **Use the Polaris CA for HTTPS and Star enrollment**. With OpenSSL installed, this generates the public CA certificate `cert.crt`, its private key `cert.key`, and the HTTPS certificate for Polaris. Keep `cert.key` on Polaris. To enable enrollment on an existing Polaris installation, rerun the installer, choose to replace the service configuration, and accept the CA setup.
 
+If clients use more than one Polaris IP, add the other addresses at **Additional Polaris certificate IPs**. To update the certificate on an existing installation, repeat `--ip` for every required address and restart Polaris. This keeps the same CA and private key.
+
+```bash
+cd ~/constellation
+./polaris.py tls --ip 192.0.2.10 --ip 192.168.50.10
+systemctl restart constellation-polaris.service
+```
+
 On Polaris, register the Star's IP and issue a one-time enrollment code:
 
 ```bash

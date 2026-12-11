@@ -587,7 +587,13 @@ def configure_service(component: str, program: Path, scope: str) -> tuple[Path, 
         authority = directory / "cert.crt"
         if managed:
             cert_ip = local_ip if ipaddress.ip_address(host).is_unspecified else host
-            subprocess.run([sys.executable, str(program), "tls", "--ip", cert_ip], check=True)
+            print(f"Primary IP for the Polaris certificate: {cert_ip}")
+            extra_ips = ask("Additional Polaris certificate IPs (comma-separated)")
+            tls_command = [sys.executable, str(program), "tls", "--ip", cert_ip]
+            for value in extra_ips.split(","):
+                if value.strip():
+                    tls_command.extend(("--ip", value.strip()))
+            subprocess.run(tls_command, check=True)
             print(f"Public CA certificate for Stars: {authority}")
         star_cert = directory / "star.crt"
         polaris_ca = directory / "polaris-ca.crt"
