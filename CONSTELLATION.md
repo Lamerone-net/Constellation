@@ -574,7 +574,7 @@ polaris stars provision spark-01      # Generate star_token and print it once
 
 The direct Star gateway and the initial Polaris registry use CLI arguments and credentials from the environment. Polaris loads `stars.json` from its own directory or from the path supplied with `--registry`. The file stores `star_id`, `ip`, `port`, and `scheme`. Use `stars set` and `stars remove` to update it. See the [Polaris registry examples](docs/architecture.md#polaris-registry).
 
-On Linux, `install.sh` keeps the program, configuration, and `.service` file in the selected directory, which defaults to `~/constellation`. It links the file into the system unit path for root or the user unit path for other users. It detects a local address and prompts for the listen address, port, credentials, and component settings. See the [installation guide](README.md#set-up-a-systemd-service).
+On Linux, `install.sh` keeps the program, configuration, and `.service` file in the selected directory, which defaults to `~/constellation`. It links the file into the system unit path for root or the user unit path for other users. Polaris service setup generates the shared `POLARIS_TOKEN` in `polaris.env` when it is missing. Use that token in every `star.env` for the same Polaris. See the [installation guide](README.md#set-up-a-systemd-service).
 
 The TOML examples below show the planned configuration for Polaris and the job worker.
 

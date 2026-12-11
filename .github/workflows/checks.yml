@@ -83,8 +83,13 @@ jobs:
           export SYSTEMCTL_LOG="$scratch/systemctl.log"
           export TEST_INSTALL_DIR="$scratch/install area"
           installer=$(cat install.sh)
-          sh -c "$installer" constellation-install star --from . --dir "$TEST_INSTALL_DIR" --service --service-scope user </dev/null
+          unset POLARIS_TOKEN POLARIS_ADMIN_TOKEN
+          XDG_CONFIG_HOME="$scratch/waiting-config" sh -c "$installer" constellation-install star \
+            --from . --dir "$scratch/waiting" --service --service-scope user </dev/null
+          grep -Fx 'POLARIS_TOKEN=""' "$scratch/waiting/star.env"
+          test ! -e "$SYSTEMCTL_LOG"
           sh -c "$installer" constellation-install polaris --from . --dir "$TEST_INSTALL_DIR" --service --service-scope user </dev/null
+          sh -c "$installer" constellation-install star --from . --dir "$TEST_INSTALL_DIR" --service --service-scope user </dev/null
           python - <<'PY'
           import json
           import os

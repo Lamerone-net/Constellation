@@ -14,7 +14,7 @@ python src/polaris/polaris.py stars remove spark-01
 
 `stars set` adds a node or updates an existing ID. Registry commands replace the JSON file atomically. Polaris rereads the registry on each list request, so updates take effect without restarting it. Network nodes require HTTPS. For a Star running over HTTP on the same host, for example during development, use `stars set local 127.0.0.1 --scheme http`.
 
-To start the API, set `POLARIS_ADMIN_TOKEN` for access to the node list. To check node status, set `POLARIS_TOKEN` to the same value configured on the Stars. Use `serve --ca-bundle` to provide the internal CA when needed. Use `--host`, `--tls-cert`, and `--tls-key` to expose Polaris on the LAN. Each Star certificate must be valid for the configured IP address.
+The Polaris installer generates `POLARIS_ADMIN_TOKEN` for access to the node list and `POLARIS_TOKEN` for status checks and other Star requests. Use the same `POLARIS_TOKEN` in every `star.env` for this Polaris. For manual setup, pass both tokens to Polaris through the environment and share only `POLARIS_TOKEN` with Stars. Use `serve --ca-bundle` to provide the internal CA when needed. Use `--host`, `--tls-cert`, and `--tls-key` to expose Polaris on the LAN. Each Star certificate must be valid for the configured IP address.
 
 ```bash
 python src/polaris/polaris.py serve
@@ -30,7 +30,7 @@ curl -H "Authorization: Bearer $POLARIS_ADMIN_TOKEN" 'http://127.0.0.1:8440/v1/s
 
 Star forwards `GET /v1/models`, `GET /v1/models/{model_id}`, and POST requests to `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, and `/v1/messages`. Availability depends on the backend version and model. For example, Unsloth documents `/v1/completions` for GGUF or MLX models. [DwarfStar4 API](https://github.com/antirez/ds4/blob/main/docs/SERVER.md) · [Unsloth API](https://unsloth.ai/docs/basics/api)
 
-Start the chosen backend with a model loaded. Pass the Star token in `POLARIS_TOKEN`, the Studio key in `UNSLOTH_API_KEY`, and a DS4 key in `DS4_API_KEY` if needed. Star uses each backend's own credentials for outgoing requests. If you use `unsloth run` to serve other users, start it with `--disable-tools` to disable host-side execution tools. [Unsloth configuration](https://unsloth.ai/docs/basics/api#enable-or-disable-server-side-tools)
+Start the chosen backend with a model loaded. Pass the token from `polaris.env` in Star's `POLARIS_TOKEN`, the Studio key in `UNSLOTH_API_KEY`, and a DS4 key in `DS4_API_KEY` if needed. Star uses each backend's own credentials for outgoing requests. If you use `unsloth run` to serve other users, start it with `--disable-tools` to disable host-side execution tools. [Unsloth configuration](https://unsloth.ai/docs/basics/api#enable-or-disable-server-side-tools)
 
 ```bash
 python src/star/star.py --ds4-url http://127.0.0.1:8000 --unsloth-url http://127.0.0.1:8888
