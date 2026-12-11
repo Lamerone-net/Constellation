@@ -1,0 +1,10 @@
+{
+  "stars": [
+    {
+      "star_id": "spark-01",
+      "ip": "192.0.2.10",
+      "port": 8450,
+      "scheme": "https"
+    }
+  ]
+}

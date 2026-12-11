@@ -1,0 +1,839 @@
+# Constellation — Project specification
+
+> Reference for developers and AI agents implementing the system.
+> Specification version 0.5 (draft), dated 2026-12-11.
+
+---
+
+## 0. Instructions for implementing the project
+
+Read this entire document before writing code.
+
+1. **Use documented LLM backend APIs.** Star forwards native requests to `ds4-server` and Unsloth Studio (§6.1). For the job worker, use the interface in §7 and a working `mock` adapter for tests. Mark unverified integrations with `# TODO: verify the actual API`.
+2. **Work by milestone** (§14). Finish each milestone with passing tests and runnable code.
+3. **Follow the API contracts** in §§5–6. Propose contract changes in the specification changelog.
+4. **Use Python 3.11+ and type hints.** Keep secrets out of the code. Ship Polaris and Star as single files, `src/polaris/polaris.py` and `src/star/star.py`, using only the standard library. Star forwards native payloads for validation by the backend.
+5. When the specification leaves a choice open, choose the simplest option and record it as a short ADR in `docs/decisions.md`.
+
+---
+
+## 1. Objective
+
+The local inference fleet includes two types of machines.
+
+- **NVIDIA DGX Spark** (GB10, CUDA)
+- **ASUS with AMD Ryzen AI Max "Strix Halo"** (ROCm / Vulkan)
+
+All machines have **DwarfStar 4 (DS4)** and **Unsloth** installed.
+
+Constellation **receives inference requests at a single address and distributes them** across available machines. Clients use one address. Constellation selects the machine for each task and handles queues, failures, and result collection.
+
+### 1.1 Goals for v1
+
+- A single entry point (Polaris) with an authenticated REST API.
+- A dynamic registry of nodes (Stars) and the services and models each offers.
+- A task queue that assigns work to the first free, compatible node.
+- UUID-based tracking for every task.
+- Fault tolerance that preserves tasks when a node disappears.
+- A plugin architecture for DS4, Unsloth, and future backends.
+
+### 1.2 After v1 (roadmap, §15)
+
+- Token streaming (SSE or WebSocket).
+- An OpenAI-compatible endpoint.
+- A web dashboard.
+- Distributed fine-tuning. Version 1 uses Unsloth only for inference.
+- High availability for Polaris. Version 1 uses one Polaris instance.
+
+---
+
+## 2. Glossary
+
+| Term | Meaning |
+|---|---|
+| **Constellation** | The project as a whole. |
+| **Polaris** | The central server. Receives client requests, maintains the Star registry, manages the queue, assigns tasks, and retains results. |
+| **Star** | A worker node. Runs on each compute machine, exposes local LLM services, and executes tasks from Polaris. |
+| **Client** | Any application that sends prompts to Polaris. |
+| **Service** | An LLM backend offered by a Star, such as `ds4` or `unsloth`. |
+| **Model** | A specific model served by a service, such as `qwen3-32b`. |
+| **Task** | An inference request with a `task_id` (UUID) assigned by Polaris. |
+| **Job** | The execution of a task on a Star, with a `job_id` (UUID) assigned by the Star. |
+| **Slot** | A unit of Star capacity. The number of slots determines how many jobs can run concurrently. |
+| **Heartbeat** | A periodic message from Star to Polaris reporting node status. |
+
+> Polaris tracks the mapping between its `task_id` and the Star's `job_id`. Retrying a task on different nodes can give it several jobs over time.
+
+---
+
+## 3. Architecture
+
+```
+                  ┌──────────────────────────────┐
+  Client ──HTTPS──▶│           POLARIS            │
+  (API key)        │                              │
+                   │  Client API   (port 8440)    │
+                   │  Star API     (port 8441)    │
+                   │  Scheduler + Queue           │
+                   │  DB (SQLite)                 │
+                   └───────┬───────────▲──────────┘
+                           │           │
+          dispatch / poll  │           │  register / heartbeat / events
+          (Polaris → Star) │           │  (Star → Polaris)
+                           ▼           │
+        ┌──────────────────┴───────────┴───────────────────┐
+        │                                                  │
+  ┌─────┴──────┐        ┌────────────┐        ┌────────────┴┐
+  │   STAR     │        │   STAR     │        │    STAR     │
+  │ spark-01   │        │ spark-02   │        │  halo-01    │
+  │ port 8450  │        │ port 8450  │        │  port 8450  │
+  │ ┌────────┐ │        │ ┌────────┐ │        │ ┌────────┐  │
+  │ │ DS4    │ │        │ │ DS4    │ │        │ │ DS4    │  │
+  │ │Unsloth │ │        │ │Unsloth │ │        │ │Unsloth │  │
+  │ └────────┘ │        │ └────────┘ │        │ └────────┘  │
+  │ SQLite DB  │        │ SQLite DB  │        │ SQLite DB   │
+  └────────────┘        └────────────┘        └─────────────┘
+```
+
+### 3.1 Communication flows
+
+Polaris and Star communicate in both directions on separate ports.
+
+| Direction | Purpose | Endpoint |
+|---|---|---|
+| Client → Polaris | Submit prompts, check status, and retrieve results | Client API, port 8440 |
+| Star → Polaris | Registration, heartbeats, and completion notifications | Polaris Star API, port 8441 |
+| Polaris → Star | Submit jobs, request status and results, and cancel jobs | Star API, port 8450 |
+
+The table gives the default ports. All are configurable.
+
+### 3.2 Successful task flow
+
+```
+Client            Polaris                         Star               Local LLM
+  │ POST /v1/prompts │                              │                     │
+  │─────────────────▶│ save task (queued)           │                     │
+  │◀── 202 task_id ──│                              │                     │
+  │                  │ scheduler selects a Star     │                     │
+  │                  │ POST /v1/jobs ──────────────▶│ save job (accepted) │
+  │                  │◀──────────── 202 job_id ─────│                     │
+  │                  │ task → dispatched            │ job → running ─────▶│
+  │                  │                              │◀──── response ──────│
+  │                  │                              │ save result         │
+  │                  │◀── POST /v1/stars/{id}/events (job_completed) ─────│
+  │                  │ GET /v1/jobs/{job_id} ──────▶│                     │
+  │                  │◀──────────── result ─────────│                     │
+  │                  │ save result, task → completed                      │
+  │ GET /v1/prompts/{task_id}                       │                     │
+  │─────────────────▶│                              │                     │
+  │◀── completed + output                           │                     │
+```
+
+When a job finishes, Polaris copies the result to its own database. The result remains available if the Star goes offline. The Star retains its own copy for a configurable period.
+
+The `job_completed` event reduces retrieval latency. Polaris also polls in-progress jobs every 5 seconds by default so it can recover missed events.
+
+---
+
+## 4. Data model
+
+### 4.1 Task states (Polaris)
+
+```
+              ┌──────────── cancel ─────────────┐
+              │                                 ▼
+ queued ──▶ dispatched ──▶ running ──▶ completed
+   │            │             │
+   │            └──── error or lost node ──▶ queued (retry if attempts < max)
+   │                          │
+   │                          └──▶ failed (attempts exhausted or unrecoverable error)
+   │
+   └──▶ cancelled           (also from dispatched or running)
+   └──▶ expired             (queued beyond queue_timeout)
+```
+
+| State | Meaning |
+|---|---|
+| `queued` | Waiting for a compatible Star with a free slot. |
+| `dispatched` | Sent to a Star that accepted it. |
+| `running` | The Star confirmed that execution started. |
+| `completed` | Result available in Polaris. Terminal. |
+| `failed` | Permanent failure. Terminal. |
+| `cancelled` | Cancelled by the client. Terminal. |
+| `expired` | Still unassigned when `queue_timeout` elapsed. Terminal. |
+
+### 4.2 Job states (Star)
+
+`accepted` → `running` → `completed` | `failed` | `cancelled`
+
+### 4.3 Polaris entities
+
+**Task**
+
+| Field | Type | Notes |
+|---|---|---|
+| `task_id` | UUID v4 | Primary key. |
+| `client_id` | str | Derived from the API key. |
+| `status` | enum | §4.1 |
+| `service` | str | Required. For example, `ds4` or `unsloth`. |
+| `model` | str \| null | If null, the Star uses the service's default model. |
+| `input` | JSON | Chat `messages` or a text `prompt`. |
+| `params` | JSON | `temperature`, `max_tokens`, `top_p`, `stop`, `seed`… |
+| `priority` | int | 0–9, default 5. Higher values run first. |
+| `metadata` | JSON | Free-form data for the client. |
+| `target_star` | str \| null | Optional constraint to a specific Star. |
+| `attempts` | int | Number of dispatches. |
+| `max_attempts` | int | Default 3. |
+| `star_id` | str \| null | Current or most recent Star. |
+| `job_id` | UUID \| null | Current job on the Star. |
+| `output` | JSON \| null | Result (§4.5). |
+| `error` | JSON \| null | `{code, message, details}`. |
+| `created_at`, `dispatched_at`, `started_at`, `finished_at` | datetime UTC | ISO 8601. |
+| `timeout_s` | int | Execution timeout. Default 600. |
+
+**Star (registry)**
+
+| Field | Type | Notes |
+|---|---|---|
+| `star_id` | str | Unique name, for example `spark-01`. |
+| `base_url` | str | For example, `https://10.0.0.21:8450`. |
+| `hardware` | JSON | `{vendor, platform, gpu, memory_gb}`, for example `{"vendor":"nvidia","platform":"dgx-spark"}`. |
+| `services` | JSON | List of services and models (§4.4). |
+| `slots_total` | int | Advertised capacity. |
+| `slots_busy` | int | From the last heartbeat. |
+| `state` | enum | `online`, `draining`, `offline`. |
+| `last_heartbeat` | datetime | |
+| `version` | str | Star software version. |
+| `stats` | JSON | Completed and failed job counts and average duration. |
+
+### 4.4 Service advertisement (from Star)
+
+```json
+{
+  "services": [
+    {
+      "name": "ds4",
+      "healthy": true,
+      "models": [
+        {"id": "qwen3-32b", "loaded": true,  "context_length": 32768},
+        {"id": "llama-3.3-70b", "loaded": false, "context_length": 131072}
+      ],
+      "default_model": "qwen3-32b"
+    },
+    {
+      "name": "unsloth",
+      "healthy": true,
+      "models": [{"id": "gemma-3-27b", "loaded": true}],
+      "default_model": "gemma-3-27b"
+    }
+  ]
+}
+```
+
+The `loaded` flag lets the scheduler prefer nodes that already have the model in memory (§8.2).
+
+### 4.5 Result format
+
+```json
+{
+  "text": "…model response…",
+  "finish_reason": "stop",
+  "usage": {"prompt_tokens": 120, "completion_tokens": 512, "total_tokens": 632},
+  "timing": {"queue_ms": 340, "load_ms": 0, "inference_ms": 8123},
+  "served_by": {"star_id": "spark-01", "service": "ds4", "model": "qwen3-32b"},
+  "raw": {}
+}
+```
+
+`raw` contains the original backend response for debugging. Pass `?include_raw=false` to omit it.
+
+---
+
+## 5. Polaris API
+
+Base URL: `https://<polaris>:8440/v1`
+Authentication uses `Authorization: Bearer <client_api_key>`.
+Requests and responses use UTF-8 JSON with ISO 8601 UTC timestamps.
+
+> The initial draft used `/v1/prompt` with a UUID parameter for cancellation and status. The canonical REST route is `/v1/prompts/{task_id}`, which can be documented directly in OpenAPI. The `/v1/prompt?id=<uuid>` compatibility alias is optional.
+
+### 5.1 Client API
+
+#### `GET /v1/info`
+Overall system status.
+
+```json
+{
+  "name": "polaris",
+  "version": "0.1.0",
+  "uptime_s": 86400,
+  "stars": {"online": 4, "draining": 0, "offline": 1, "slots_total": 6, "slots_busy": 3},
+  "queue": {"queued": 12, "dispatched": 1, "running": 3},
+  "totals": {"completed": 15230, "failed": 41, "cancelled": 7, "expired": 0},
+  "services": {"ds4": ["qwen3-32b", "llama-3.3-70b"], "unsloth": ["gemma-3-27b"]}
+}
+```
+
+#### `POST /v1/prompts`
+Creates a task and responds immediately. Execution runs asynchronously.
+
+Request
+```json
+{
+  "service": "ds4",
+  "model": "qwen3-32b",
+  "messages": [
+    {"role": "system", "content": "You are a technical assistant."},
+    {"role": "user", "content": "Explain what a mutex is."}
+  ],
+  "params": {"temperature": 0.7, "max_tokens": 1024},
+  "priority": 5,
+  "timeout_s": 600,
+  "metadata": {"course": "concurrency-101"}
+}
+```
+Send either `messages` or `"prompt": "text"`. One is required.
+
+Response with `202 Accepted`
+```json
+{"task_id": "3f6c…", "status": "queued", "created_at": "2026-12-11T09:50:00Z"}
+```
+
+Error responses include `400` for an invalid payload, `401` for missing or invalid authentication, `422` when no registered Star offers the service or model, and `429` when the queue reaches `max_queue_size`.
+
+#### `GET /v1/prompts`
+Lists the caller's tasks. Administrators can see all tasks.
+
+Query: `status`, `service`, `model`, `star_id`, `since`, `until`, `limit` (default 50, max 500), `cursor`.
+Pass `?full=true` to include the full `input` and `output`.
+
+```json
+{"items": [ {…task…} ], "next_cursor": "…"}
+```
+
+#### `GET /v1/prompts/{task_id}`
+Returns task status and the result if the task is complete.
+
+Pass the optional `wait=<seconds>` parameter (maximum 60) to long-poll. The server responds when the task reaches a terminal state or the wait elapses, so clients can poll less frequently.
+
+#### `DELETE /v1/prompts/{task_id}`
+- A `queued` task is removed from the queue and marked `cancelled`.
+- For a `dispatched` or `running` task, Polaris forwards cancellation to the Star and marks the task `cancelled`.
+- A terminal task returns `409 Conflict` by default. Pass `?purge=true` to delete its database record.
+
+#### `GET /v1/stars` *(admin)*
+The initial implementation returns the `stars.json` registry under the `stars` key and requires `POLARIS_ADMIN_TOKEN`. Pass `?probe=true` to include each node's availability and, for ready nodes, its service and models. Slot data and statistics are part of the planned dynamic registry.
+
+#### `POST /v1/stars/{star_id}/drain` *(admin)*
+Sets the Star to `draining`. The Star finishes current tasks and stops receiving new assignments. `POST /v1/stars/{star_id}/resume` sets it back to `online`.
+
+#### `GET /v1/health`
+Returns `{"status":"ok"}` without authentication for monitoring and reverse proxies.
+
+### 5.2 Polaris Star API (used by Stars)
+
+Base URL: `https://<polaris>:8441/v1`
+Authentication uses `Authorization: Bearer <star_token>` (§9).
+
+#### `POST /v1/stars/register`
+The Star sends this request at startup. Re-registration is idempotent and updates its record.
+
+```json
+{
+  "star_id": "spark-01",
+  "base_url": "https://10.0.0.21:8450",
+  "version": "0.1.0",
+  "hardware": {"vendor": "nvidia", "platform": "dgx-spark", "memory_gb": 128},
+  "slots_total": 2,
+  "services": [ … as in §4.4 … ]
+}
+```
+Response body is `{"accepted": true, "heartbeat_interval_s": 10}`.
+
+#### `POST /v1/stars/{star_id}/heartbeat`
+The Star sends this request every `heartbeat_interval_s` seconds.
+
+```json
+{
+  "slots_busy": 1,
+  "jobs": [{"job_id": "…", "task_id": "…", "status": "running"}],
+  "services": [ … only on changes, such as a model loading or unloading … ],
+  "load": {"gpu_util": 0.93, "mem_used_gb": 71.2}
+}
+```
+
+The response can include commands for the Star, such as `{"commands": [{"type": "cancel", "job_id": "…"}]}`. This fallback delivers cancellations when Polaris cannot reach the Star directly.
+
+#### `POST /v1/stars/{star_id}/events`
+Asynchronous notifications from the Star.
+
+```json
+{"type": "job_completed", "job_id": "…", "task_id": "…", "status": "completed"}
+```
+Event types are `job_started`, `job_completed`, `job_failed`, and `service_changed`.
+
+#### `POST /v1/stars/{star_id}/deregister`
+Graceful Star shutdown.
+
+---
+
+## 6. Star API (used by Polaris)
+
+This section defines the planned job management API for the worker. Section 6.1 describes the direct gateway available today.
+
+Base URL: `https://<star>:8450/v1`
+Star accepts requests from Polaris using `Authorization: Bearer <polaris_token>` (§9).
+
+#### `GET /v1/status`
+The worker will extend the gateway readiness data in §6.1 with node capacity and operational state.
+
+```json
+{
+  "star_id": "spark-01",
+  "state": "busy",
+  "slots_total": 2,
+  "slots_busy": 2,
+  "services": [ … ],
+  "jobs": {"accepted": 0, "running": 2, "completed_recent": 154}
+}
+```
+`state` is `idle` when all slots are free, `available` when at least one slot is free, `busy` when all slots are occupied, or `degraded` when the backend is unhealthy.
+
+#### `POST /v1/jobs`
+Polaris submits a job. The Star assigns a `job_id`, saves the job, and passes it to the LLM backend.
+
+Request
+```json
+{
+  "task_id": "3f6c…",
+  "service": "ds4",
+  "model": "qwen3-32b",
+  "messages": [ … ],
+  "params": { … },
+  "timeout_s": 600
+}
+```
+Response with `202` is `{"job_id": "a91e…", "status": "accepted"}`.
+Error `409` means all slots are occupied. Polaris requeues the task without counting an attempt. Error `422` means the service or model is unavailable.
+
+While a job exists, a repeated `POST /v1/jobs` with the same `task_id` returns its existing `job_id`. This prevents duplicate executions when the same Star receives a network retry.
+
+#### `GET /v1/jobs/{job_id}`
+Job status and result (§4.5 format).
+
+#### `GET /v1/jobs`
+Lists queued, running, and recent jobs. Filter with `status`, `since`, and `limit`.
+
+#### `DELETE /v1/jobs/{job_id}`
+Attempts to interrupt a running job if the backend supports cancellation and marks it `cancelled`.
+
+#### `GET /v1/health`
+Liveness check without authentication.
+
+### 6.1 Direct inference gateway
+
+Each node runs one backend at a time to stay within its RAM budget. The single-file gateway `src/star/star.py` periodically checks the native `GET /v1/models` endpoints of `ds4-server` and Unsloth Studio. It identifies the backend from `owned_by` and uses `loaded: true` to identify ready Unsloth generation models. When exactly one backend is ready, Star forwards native `/v1/...` requests with their original method, path, and payload. It returns the backend's HTTP status and body, including SSE on this direct channel. Each request stays on the backend to which it was forwarded.
+
+The gateway exposes `GET /v1/status` with the service and ready model IDs. Status and proxy routes return `503` when no backend is ready or when both are ready. Routes require `POLARIS_TOKEN`, except the liveness endpoint `GET /v1/health`. HTTP forwarding to Unsloth requires Unsloth Studio with its external API enabled.
+
+See the [Star gateway documentation](docs/architecture.md#star-gateway) for configuration and request examples.
+
+---
+
+## 7. Backend adapter (Star)
+
+Each service uses an adapter that implements a common interface. This lets you add backends such as llama.cpp, vLLM, or Ollama independently of the rest of Star.
+
+```python
+from abc import ABC, abstractmethod
+from pydantic import BaseModel
+
+class GenerateRequest(BaseModel):
+    model: str | None
+    messages: list[dict] | None = None
+    prompt: str | None = None
+    params: dict = {}
+    timeout_s: int = 600
+
+class GenerateResult(BaseModel):
+    text: str
+    finish_reason: str | None
+    usage: dict | None
+    timing: dict | None
+    raw: dict | None
+
+class ModelInfo(BaseModel):
+    id: str
+    loaded: bool
+    context_length: int | None = None
+
+class BackendAdapter(ABC):
+    name: str  # "ds4", "unsloth", "mock", ...
+
+    @abstractmethod
+    async def health(self) -> bool: ...
+
+    @abstractmethod
+    async def list_models(self) -> list[ModelInfo]: ...
+
+    @abstractmethod
+    async def generate(self, req: GenerateRequest) -> GenerateResult: ...
+
+    async def cancel(self, job_id: str) -> bool:
+        """Attempt cancellation if supported. The default returns False."""
+        return False
+```
+
+Adapters planned for v1
+
+| Adapter | Status | Notes |
+|---|---|---|
+| `mock` | **Required** | Synthetic response with a configurable delay for tests and examples. |
+| `ds4` | Planned | Verify invocation details (§12). |
+| `unsloth` | Planned | Verify inference details (§12). |
+| `openai_compat` | Recommended | Generic adapter for servers exposing `/v1/chat/completions`. DS4 and Unsloth adapters can build on it if their APIs are OpenAI-compatible. |
+
+Enable and configure adapters in the Star configuration file (§10.2).
+
+---
+
+## 8. Scheduler (Polaris)
+
+### 8.1 Scheduling rules
+
+The scheduler runs in an asynchronous loop. A new task, a heartbeat with available slots, a completed job, or a 1-second timer wakes it.
+
+Process queued tasks by **descending priority**, then in **FIFO** order (`created_at`).
+
+1. Filter for **compatible** Stars. A candidate has `state == online`, offers a healthy service and the requested model (or no particular model was requested), and matches `target_star` when specified.
+2. Keep Stars with **free slots** (`slots_busy < slots_total`).
+3. Select a Star using the configured strategy (§8.2).
+4. Send `POST /v1/jobs`. On success, mark the task `dispatched` and increment local `slots_busy` to reserve capacity until the next heartbeat.
+5. When no compatible Star has a free slot, leave the task queued and continue to the next task. This prevents head-of-line blocking across services.
+
+### 8.2 Node selection strategy
+
+The default strategy is `affinity_least_loaded`.
+
+1. Prefer Stars with the requested model **already loaded** (`loaded: true`). Large models can take minutes to load.
+2. Break ties by choosing the Star with the highest fraction of free slots.
+3. If tied, choose the Star whose last assignment was earliest (round-robin).
+
+The configuration also supports `first_free` (select the first free node) and `round_robin`.
+
+### 8.3 Failure handling
+
+| Event | Action |
+|---|---|
+| No heartbeat for `3 × heartbeat_interval` | Mark the Star `offline`. Its `dispatched` and `running` tasks return to `queued` with `attempts` incremented or become `failed` if `attempts >= max_attempts`. |
+| `POST /v1/jobs` fails with a network error | Try another Star immediately without counting an attempt. |
+| Star returns `409` because it is full | Keep the task queued and update `slots_busy` for that Star. |
+| Job `failed` with a recoverable error (out of memory or backend restart) | Requeue if `attempts < max_attempts`. |
+| Job `failed` with an unrecoverable error (invalid input or unknown model) | Mark the task `failed` immediately. |
+| Job exceeds `timeout_s` | Polaris requests cancellation and marks the task `failed` with code `timeout`. |
+| Task stays queued beyond `queue_timeout_s` | Mark the task `expired`. |
+| A Star comes back online after being marked offline | Polaris sends cancellation for any reported jobs that were already reassigned. If a job completes anyway, Polaris keeps the first valid result and discards the others. |
+
+Delivery is *at least once*. In edge cases such as a network partition, a prompt can run twice. This is acceptable for inference and must be documented for clients.
+
+---
+
+## 9. Security
+
+### 9.1 Transport
+
+- **HTTPS is required** on all ports, including on the LAN.
+- Version 1 uses certificates from an **internal CA**, for example one created with `step-ca` or `openssl`. Polaris and Star verify certificates using the bundle set in `ca_bundle`.
+- Version 2 may use **mTLS** between Polaris and Star to replace the tokens in §9.2.
+
+### 9.2 Authentication
+
+| Channel | Mechanism |
+|---|---|
+| Client → Polaris | Per-client bearer API keys. Polaris stores only the **hash**, for example salted SHA-256 or Argon2. The `client` role sees its own tasks. The `admin` role sees all tasks and manages Stars. |
+| Star → Polaris | Per-Star `star_token`. Polaris generates a distinct token for each node at provisioning time. |
+| Polaris → Star | Polaris `polaris_token`, configured on each Star. This token is required for Polaris requests. |
+
+Key management commands
+```
+polaris keys create --name "training-app" --role client
+polaris keys revoke <key_id>
+polaris stars provision spark-01      # Generate star_token and print it once
+```
+
+### 9.3 Other measures
+
+- Per-key rate limiting for task creation, configurable with a default of 60 requests per minute.
+- A payload size limit of 1 MB by default.
+- Prompts and results can contain sensitive data. Log metadata such as IDs, sizes, and timings. An explicit debug flag can enable content logging when needed.
+- Configurable retention and periodic cleanup for Polaris tasks (default 30 days) and Star jobs (default 7 days).
+
+---
+
+## 10. Configuration
+
+The direct Star gateway and the initial Polaris registry use CLI arguments and credentials from the environment. Polaris loads `stars.json` from its own directory or from the path supplied with `--registry`. The file stores `star_id`, `ip`, `port`, and `scheme`. Use `stars set` and `stars remove` to update it. See the [Polaris registry examples](docs/architecture.md#polaris-registry).
+
+On Linux, `install.sh` can configure either component as a systemd user service. It detects a local address and prompts for the listen address, port, credentials, and component settings. See the [installation guide](README.md#set-up-a-systemd-user-service).
+
+The TOML examples below show the planned configuration for Polaris and the job worker.
+
+Pass the TOML file path with `--config`. Environment variables (`POLARIS_…`, `STAR_…`) can override every value. Load secrets from environment variables or from files outside the repository.
+
+### 10.1 `polaris.toml`
+```toml
+[server]
+client_host = "0.0.0.0"
+client_port = 8440
+star_host   = "0.0.0.0"
+star_port   = 8441
+tls_cert    = "/etc/constellation/polaris.crt"
+tls_key     = "/etc/constellation/polaris.key"
+ca_bundle   = "/etc/constellation/ca.crt"
+
+[storage]
+db_path        = "/var/lib/constellation/polaris.db"
+retention_days = 30
+
+[scheduler]
+strategy           = "affinity_least_loaded"   # first_free | round_robin
+max_queue_size     = 10000
+queue_timeout_s    = 3600
+default_timeout_s  = 600
+max_attempts       = 3
+poll_interval_s    = 5
+
+[stars]
+heartbeat_interval_s = 10
+offline_after_missed = 3
+polaris_token_env    = "POLARIS_TOKEN"   # Token Polaris sends to Stars
+
+[logging]
+level  = "INFO"
+format = "json"
+```
+
+### 10.2 `star.toml`
+```toml
+[star]
+star_id     = "spark-01"
+host        = "0.0.0.0"
+port        = 8450
+public_url  = "https://10.0.0.21:8450"   # Address Polaris uses to reach the Star
+slots       = 2
+tls_cert    = "/etc/constellation/star.crt"
+tls_key     = "/etc/constellation/star.key"
+ca_bundle   = "/etc/constellation/ca.crt"
+
+[polaris]
+url            = "https://polaris.lan:8441"
+star_token_env = "STAR_TOKEN"
+polaris_token_env = "POLARIS_TOKEN"   # Token expected on Polaris requests
+
+[storage]
+db_path        = "/var/lib/constellation/star.db"
+retention_days = 7
+
+[hardware]
+vendor    = "nvidia"      # nvidia | amd
+platform  = "dgx-spark"   # dgx-spark | strix-halo
+memory_gb = 128
+
+[services.ds4]
+enabled  = true
+adapter  = "ds4"
+endpoint = "http://127.0.0.1:8000"
+default_model = "deepseek-v4-flash"   # Example. Check the ID with GET /v1/models.
+
+[services.unsloth]
+enabled  = true
+adapter  = "unsloth"
+endpoint = "http://127.0.0.1:8888"   # Use the actual Unsloth Studio URL
+# Set default_model to the ID returned by GET /v1/models.
+
+[services.mock]
+enabled  = false
+adapter  = "mock"
+delay_ms = 500
+```
+
+---
+
+## 11. Technology stack and repository structure
+
+### 11.1 Technology stack
+
+| Component | Choice | Rationale |
+|---|---|---|
+| Language | Python 3.11+ | Required for the AI ecosystem. |
+| Web server | `http.server` | Polaris and Star each ship as a single Python file. |
+| HTTP client | `http.client` | Calls between components and to backends. |
+| Validation | Standard library types and functions | Star delegates native payload validation to the backends. |
+| Database | SQLite in WAL mode with `sqlite3` | Planned for tasks and jobs. The persistence layer separates data access from application logic. |
+| Configuration | `argparse`, `json` for `stars.json`, and `tomllib` for the planned TOML configuration | |
+| Logging | `logging` with JSON output | |
+| Metrics | `/metrics` endpoint | Open requirement for v1. |
+| Tests | pytest, pytest-asyncio, respx | respx simulates HTTP calls. |
+| Code quality | ruff, mypy | |
+| Execution | `python polaris.py` or `python star.py` | Development tools can be configured in `pyproject.toml`. |
+| Deployment | systemd units and an optional Dockerfile | |
+
+### 11.2 Repository structure
+
+```
+constellation/
+├── pyproject.toml
+├── README.md
+├── CONSTELLATION.md            # This specification
+├── docs/
+│   ├── decisions.md            # ADR
+│   └── api.md                  # Generated from OpenAPI
+├── src/
+│   ├── polaris/
+│   │   ├── polaris.py          # Polaris registry, CLI, and server
+│   │   └── stars.json          # Local node addresses
+│   └── star/
+│       └── star.py             # Native gateway and planned worker logic
+├── deploy/
+│   ├── polaris.service
+│   ├── star.service
+│   ├── polaris.example.toml
+│   └── star.example.toml
+└── tests/
+    ├── unit/
+    ├── integration/            # In-process Polaris and multiple Stars with mock adapters
+    └── conftest.py
+```
+
+Commands
+```
+python src/polaris/polaris.py serve
+python src/star/star.py --help
+```
+
+---
+
+## 12. Deployment details to verify with the project owner
+
+Confirm these details before using them to guide implementation or deployment.
+
+1. **DwarfStar 4.** The gateway uses `ds4-server`. Check each node's version, URL, loaded models, concurrency capacity, and support for interrupting generation.
+2. **Unsloth.** The gateway uses the public HTTP API of Unsloth Studio. Check that each node runs a Studio version with the external API, and confirm the URL, key, and active model capacity.
+3. **Slots per node.** How many concurrent jobs can each machine run for each model? Each node runs DS4 or Unsloth within the available RAM.
+4. **Model loading.** Are models fixed per node, or should Polaris be able to ask a Star to load a different one? Version 1 uses fixed models declared in configuration.
+5. **Networking.** Are all machines on one LAN? Can Polaris reach Stars directly without NAT? Is internal DNS available?
+6. **Streaming.** Do clients need streaming immediately? If so, move it forward on the roadmap.
+7. **Expected traffic.** Estimate requests per day and typical prompt and response sizes to plan retention and database capacity.
+
+---
+
+## 13. Non-functional requirements
+
+- **Added latency.** Polaris adds less than 50 ms to LAN dispatch, excluding inference time.
+- **Robustness.** Tasks survive a Polaris restart. On startup, Polaris reloads nonterminal tasks from the database and asks the Stars for job status.
+- **Star restart.** Star marks accepted but unfinished jobs `failed` with reason `star_restarted` and notifies Polaris, which requeues them.
+- **Observability.** Structured logs include `task_id`, `job_id`, and `star_id` on relevant lines. `/metrics` reports queues, slots, latency, and errors by service.
+- **Documentation.** Both services expose OpenAPI documentation at `/docs`.
+
+---
+
+## 14. Milestones
+
+### M0 — Project skeleton
+
+- Repository, `pyproject.toml`, directory structure, configuration, logging, and local checks (ruff, mypy, pytest).
+- Shared Pydantic models.
+- **Acceptance criterion.** `python src/polaris/polaris.py serve` and `python src/star/star.py` start and respond at `/v1/health`.
+
+### M1 — Standalone Star
+
+- Star API (§6), worker with slots, job persistence, and `mock` adapter.
+- **Acceptance criterion.** Use `curl` to create a job, read its status and result, and cancel it.
+
+### M2 — Polaris and the registry
+
+- Registration, heartbeats, offline detection, `GET /v1/info`, and `GET /v1/stars`.
+- **Acceptance criterion.** Start three mock Stars and confirm Polaris sees them online. Stop one and confirm Polaris marks it offline within 30 seconds.
+
+### M3 — Queue and scheduler
+
+- Complete Client API (§5.1), scheduler (§8), result retrieval, events, and long polling.
+- **Acceptance criterion (integration test).** Submit 100 tasks across three mock Stars with two slots each. All tasks reach `completed`, at most six run at once, and the load is balanced.
+
+### M4 — Reliability
+
+- Retries, timeouts, propagated cancellation, Polaris and Star restarts, and retention.
+- **Acceptance criterion.** Stop a Star midway through a workload. All tasks still reach `completed`, with the other Stars taking over its work.
+
+### M5 — Real backends
+
+- `openai_compat`, `ds4`, and `unsloth` adapters after confirming the details in §12.
+- **Acceptance criterion.** Run a real prompt through Polaris on both a DGX Spark and a Strix Halo.
+
+### M6 — Security and deployment
+
+- TLS, CLI key management, rate limiting, systemd units, and an installation guide.
+- **Acceptance criterion.** Set up a new node from scratch using the README alone.
+
+---
+
+## 15. Roadmap after v1
+
+- **Token streaming** via SSE at `GET /v1/prompts/{id}/stream`, proxied from Star through Polaris to the client.
+- **OpenAI-compatible endpoint** on Polaris (`/v1/chat/completions`) so existing clients and libraries can use Constellation without changes.
+- **Client callbacks or webhooks** on task completion.
+- **Dynamic model management** so Polaris can ask a Star to load or unload a model based on demand.
+- **Batch API** to submit multiple prompts in one request.
+- **Web monitoring dashboard**.
+- **High availability for Polaris** with shared PostgreSQL.
+- **Jobs beyond inference**, including embeddings, Unsloth fine-tuning, and evaluations.
+- **Per-client quotas** for tokens or tasks per day.
+
+---
+
+## 16. Usage examples
+
+### Submit a prompt and wait for the result
+```bash
+TASK=$(curl -s -X POST https://polaris.lan:8440/v1/prompts \
+  -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"service":"ds4","model":"qwen3-32b","prompt":"Write a haiku about TCP."}' \
+  | jq -r .task_id)
+
+curl -s "https://polaris.lan:8440/v1/prompts/$TASK?wait=60" \
+  -H "Authorization: Bearer $API_KEY" | jq .output.text
+```
+
+### Minimal Python client
+```python
+import httpx
+
+POLARIS = "https://polaris.lan:8440/v1"
+HEADERS = {"Authorization": "Bearer <API_KEY>"}
+
+with httpx.Client(base_url=POLARIS, headers=HEADERS, verify="ca.crt") as c:
+    task = c.post("/prompts", json={
+        "service": "ds4",
+        "messages": [{"role": "user", "content": "Hello!"}],
+    }).json()
+
+    while True:
+        r = c.get(f"/prompts/{task['task_id']}", params={"wait": 30}).json()
+        if r["status"] in ("completed", "failed", "cancelled", "expired"):
+            break
+
+    print(r["output"]["text"] if r["status"] == "completed" else r["error"])
+```
+
+---
+
+## Specification changelog
+
+| Version | Date | Change |
+|---|---|---|
+| 0.5 | 2026-12-11 | Single-file Polaris with the `stars.json` registry and Star availability checks. |
+| 0.4 | 2026-12-11 | One active backend per node, automatic backend discovery, and forwarding on `/v1/...`. |
+| 0.3 | 2026-12-11 | Single-file Star with a gateway for the native DwarfStar4 and Unsloth Studio APIs. |
+| 0.2 | 2026-12-11 | `polaris` and `star` directories directly under `src/`. |
+| 0.1 | 2026-12-11 | Initial draft. |

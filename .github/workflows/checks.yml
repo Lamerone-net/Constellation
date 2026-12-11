@@ -1,0 +1,102 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6.2.0
+        with:
+          python-version: '3.11'
+
+      - name: Compile Python files
+        run: python -m compileall -q src
+
+      - name: Check the Polaris registry and Star CLI
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          with TemporaryDirectory() as directory:
+              registry = Path(directory) / 'stars.json'
+              cli = [sys.executable, 'src/polaris/polaris.py', '--registry', str(registry), 'stars']
+              subprocess.run(cli + ['set', 'demo', '127.0.0.1', '--scheme', 'http'], check=True)
+              result = json.loads(subprocess.check_output(cli + ['list'], text=True))
+              assert result == {'stars': [{'star_id': 'demo', 'ip': '127.0.0.1', 'port': 8450, 'scheme': 'http'}]}
+              subprocess.run(cli + ['remove', 'demo'], check=True)
+              assert json.loads(registry.read_text(encoding='utf-8')) == {'stars': []}
+
+          subprocess.run([sys.executable, 'src/star/star.py', '--help'], check=True)
+          PY
+
+      - name: Check the Linux installer
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          prefix=$(mktemp -d)
+          trap 'rm -rf -- "$prefix"' EXIT
+          sh -n install.sh
+          sh install.sh polaris --from . --prefix "$prefix"
+          sh install.sh star --from . --prefix "$prefix"
+          "$prefix/bin/star" --help
+          "$prefix/bin/polaris" stars set demo 127.0.0.1 --scheme http
+          sh install.sh polaris --from . --prefix "$prefix"
+          python -c 'import json, sys; assert json.load(open(sys.argv[1]))["stars"][0]["star_id"] == "demo"' "$prefix/share/constellation/polaris/stars.json"
+
+      - name: Check systemd service defaults
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir "$scratch/bin"
+          printf '#!/bin/sh\nprintf "192.0.2.1 dev eth0 src 192.0.2.20\\n"\n' > "$scratch/bin/ip"
+          printf '#!/bin/sh\nexit 1\n' > "$scratch/bin/systemctl"
+          chmod +x "$scratch/bin/ip" "$scratch/bin/systemctl"
+          export PATH="$scratch/bin:$PATH"
+          export XDG_CONFIG_HOME="$scratch/config"
+          installer=$(cat install.sh)
+          sh -c "$installer" constellation-install star --from . --prefix "$scratch" --service </dev/null
+          sh -c "$installer" constellation-install polaris --from . --prefix "$scratch" --service </dev/null
+          python - <<'PY'
+          import json
+          import os
+          import shlex
+          import stat
+          from pathlib import Path
+
+          config = Path(os.environ['XDG_CONFIG_HOME'])
+          tokens = []
+          for name, port in [('star', '8450'), ('polaris', '8440')]:
+              unit = (config / 'systemd' / 'user' / f'constellation-{name}.service').read_text()
+              args = shlex.split(next(line.removeprefix('ExecStart=') for line in unit.splitlines() if line.startswith('ExecStart=')))
+              assert args[args.index('--host') + 1] == '192.0.2.20'
+              assert args[args.index('--port') + 1] == port
+              assert Path(args[args.index('--tls-cert') + 1]).is_file()
+              env = config / 'constellation' / name / 'service.env'
+              assert stat.S_IMODE(env.stat().st_mode) == 0o600
+              values = {key: json.loads(value) for key, value in (line.split('=', 1) for line in env.read_text().splitlines())}
+              tokens.append(values['POLARIS_TOKEN'])
+          assert tokens[0] and tokens[0] == tokens[1]
+          PY

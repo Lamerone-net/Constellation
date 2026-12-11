@@ -1,0 +1,43 @@
+# Python and local tools
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Local configuration and keys
+.env
+.env.*
+!.env.example
+*.local.toml
+*.local.json
+*.key
+*.pem
+*.pfx
+*.p12
+/certs/
+
+# Registry and runtime data
+stars.json
+stars*.json.lock
+.stars*.json.*
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite*
+*.log
+/data/
+
+# Editor and operating system
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
