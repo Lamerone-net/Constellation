@@ -16,6 +16,8 @@ python src/polaris/polaris.py stars remove spark-01
 
 The Polaris installer generates `POLARIS_ADMIN_TOKEN` for access to the node list and `POLARIS_TOKEN` for status checks and other Star requests. Use the same `POLARIS_TOKEN` in every `star.env` for this Polaris. For manual setup, pass both tokens to Polaris through the environment and share only `POLARIS_TOKEN` with Stars. Use `serve --ca-bundle` to provide the internal CA when needed. Use `--host`, `--tls-cert`, and `--tls-key` to expose Polaris on the LAN. Each Star certificate must be valid for the configured IP address.
 
+With managed TLS enabled, Polaris creates `cert.crt` and keeps the CA key `cert.key` in its installation directory. `stars enroll STAR_ID` creates an expiring, single-use code tied to the Star's registered IP. The Star installer trusts the copy of `cert.crt` supplied by the operator, generates its private key locally, and submits a certificate signing request over HTTPS. Polaris signs a certificate for the registered IP and returns it with the shared Star token. Stars share the public CA certificate while keeping distinct server certificates and private keys. See [Star enrollment](../README.md#enroll-stars-with-the-shared-ca) for commands.
+
 ```bash
 python src/polaris/polaris.py serve
 curl -H "Authorization: Bearer $POLARIS_ADMIN_TOKEN" http://127.0.0.1:8440/v1/stars

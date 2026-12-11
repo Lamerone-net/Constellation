@@ -6,7 +6,7 @@ Polaris and Star require **Python 3.11 or later** and use only the standard libr
 
 ## Install on Linux
 
-Install Polaris first. Its service setup creates the shared token that you will need when setting up each Star. Each command downloads and runs the installer while leaving the terminal available for setup prompts.
+Install Polaris first. Each command downloads and runs the installer while leaving the terminal available for setup prompts.
 
 ```bash
 # Central server
@@ -18,13 +18,30 @@ installer=$(wget -qO- https://raw.githubusercontent.com/Lamerone-net/Constellati
 
 The installer keeps the executable Python file and all component configuration in `~/constellation`. It creates this directory if needed. Use `--dir /path` to choose another directory, or `--dir .` to install in the current directory. Use `--ref TAG_OR_COMMIT` to select a Python file version. Run the installer again to update the program while preserving the existing configuration and registry.
 
+### Enroll Stars with the shared CA
+
+During Polaris setup, accept **Use the Polaris CA for HTTPS and Star enrollment**. With OpenSSL installed, this generates the public CA certificate `cert.crt`, its private key `cert.key`, and the HTTPS certificate for Polaris. Keep `cert.key` on Polaris. To enable enrollment on an existing Polaris installation, rerun the installer, choose to replace the service configuration, and accept the CA setup.
+
+On Polaris, register the Star's IP and issue a one-time enrollment code:
+
+```bash
+cd ~/constellation
+./polaris.py stars set spark-01 192.0.2.20 --port 8450
+./polaris.py stars enroll spark-01
+cat cert.crt
+```
+
+On the Star, run the installer. Paste the entire `cert.crt`, including its `BEGIN` and `END` lines. Enter the Polaris HTTPS URL with the IP used in its certificate, then enter the one-time code. The code is valid for 15 minutes. Star creates or reuses its local private key, receives a certificate signed for the IP entered in the registry, and saves the shared `POLARIS_TOKEN` in `star.env`.
+
+Use the same public `cert.crt` for every Star and a separate enrollment code for each one. Polaris trusts the CA, so you can add Stars without copying each node's server certificate to Polaris. Rerun a Star's installer and replace its service configuration to enroll an existing node.
+
 ### Set up a systemd service
 
-In a terminal, the installer prompts for a listen address, port, and component settings. Press Enter to accept each default. It proposes the detected LAN IP and port `8450` for Star or `8440` for Polaris. For a LAN listener, provide a matching certificate and key or press Enter to generate a self-signed certificate with OpenSSL. The address defaults to loopback when a local IP or TLS setup is unavailable.
+In a terminal, the installer prompts for a listen address, port, and component settings. Press Enter to accept each default. It proposes the detected LAN IP and port `8450` for Star or `8440` for Polaris. If you skip managed TLS and use a LAN listener, supply a certificate and key or accept the defaults to generate a self-signed certificate with OpenSSL. The address defaults to loopback when a local IP or TLS setup is unavailable.
 
-The Polaris installer generates `POLARIS_TOKEN` and `POLARIS_ADMIN_TOKEN` in `~/constellation/polaris.env` if they are missing. Copy only `POLARIS_TOKEN` into `star.env` on every Star managed by that Polaris, or enter it when the Star installer prompts for it. If both components share the installation directory, Star can read the token from `polaris.env` directly. An existing token is kept on reinstall. If Star's token is still missing, the installer writes the service configuration and shows how to start it once the token has been added. Credential files use permissions `0600`.
+The Polaris installer generates `POLARIS_TOKEN` and `POLARIS_ADMIN_TOKEN` in `~/constellation/polaris.env` if they are missing. For a Star that skips enrollment, copy only `POLARIS_TOKEN` into `star.env` or enter it at the installer prompt. If both components share their installation directory, Star can read it from `polaris.env`. An existing token is kept on reinstall unless you enroll the Star with Polaris, which installs that server's shared token. Credential files use permissions `0600`.
 
-If Star uses a self-signed certificate, copy its public `star.crt` to the Polaris host. Rerun the Polaris installer, choose to replace the service configuration, and provide the certificate path when asked for the CA bundle. Keep `star.key` on the Star host. Set `UNSLOTH_API_KEY` if you use Unsloth Studio.
+For existing Stars with self-signed certificates, provide their public certificates in the additional CA bundle when configuring Polaris. The installer combines that bundle with the managed CA. Set `UNSLOTH_API_KEY` on each Star that uses Unsloth Studio.
 
 The installer writes `constellation-star.service` or `constellation-polaris.service` in the installation directory. As root, it links the file from `/etc/systemd/system` and enables it at boot. As a regular user, it links it from the systemd user unit directory. Use `--service-scope user` to explicitly choose the user manager or `--service-scope system` as root. `--no-service` installs the program only. `--service` runs setup without a terminal and uses the defaults on end of input.
 

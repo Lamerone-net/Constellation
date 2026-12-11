@@ -27,12 +27,18 @@ star.env
 polaris.crt
 polaris-ca.crt
 star.crt
+cert.crt
 /certs/
 
 # Registry and runtime data
 stars.json
 stars*.json.lock
 .stars*.json.*
+enrollments.json
+enrollments.json.lock
+.enrollments.json.*
+cert.crt.lock
+polaris.crt.lock
 *.db
 *.db-wal
 *.db-shm

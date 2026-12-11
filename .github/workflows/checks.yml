@@ -148,3 +148,7 @@ jobs:
           grep -Fx -- 'WantedBy=multi-user.target' "$system_unit"
           grep -F -- '"--port" "8457"' "$system_unit"
           grep -Fx -- '--system enable --now constellation-star.service' "$SYSTEMCTL_LOG"
+
+      - name: Check certificate enrollment over HTTPS
+        if: runner.os == 'Linux'
+        run: python tests/test_enrollment.py

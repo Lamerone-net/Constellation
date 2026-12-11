@@ -113,6 +113,7 @@ printf 'Installed %s\nTo get started: %s --help\n' "$program" "$program"
 if [ "$service_mode" = yes ] || { [ "$service_mode" = auto ] && [ -t 0 ]; }; then
     python3 - "$component" "$program" "$service_scope" 3<&0 <<'PY'
 import getpass
+import http.client
 import ipaddress
 import json
 import os
@@ -125,6 +126,7 @@ import subprocess
 import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from urllib.parse import urlsplit
 
 
 def ask(label: str, default: str = "", *, hidden: bool = False, fallback: str | None = None) -> str:
@@ -278,6 +280,81 @@ def tls_options(host: str, local_ip: str, directory: Path, component: str) -> li
     return ["--tls-cert", str(default_cert), "--tls-key", str(default_key)]
 
 
+def read_ca_certificate() -> str | None:
+    print("Paste Polaris's cert.crt, including the BEGIN and END lines. Press Enter to skip.", file=sys.stderr)
+    first = sys.stdin.readline(4096).strip()
+    if not first:
+        return None
+    if first != "-----BEGIN CERTIFICATE-----":
+        raise ValueError("cert.crt must start with -----BEGIN CERTIFICATE-----")
+    lines = [first]
+    for _ in range(256):
+        line = sys.stdin.readline(4096).strip()
+        if not line:
+            break
+        lines.append(line)
+        if line == "-----END CERTIFICATE-----":
+            return "\n".join(lines) + "\n"
+    raise ValueError("cert.crt is incomplete")
+
+
+def enroll_star(directory: Path, ca: str) -> str:
+    url = urlsplit(ask("Polaris HTTPS URL (for example https://192.0.2.10:8440)"))
+    if (url.scheme != "https" or not url.hostname or url.username is not None
+            or url.path not in {"", "/"} or url.query or url.fragment):
+        raise ValueError("enter a Polaris HTTPS URL with no credentials, path, query, or fragment")
+    code = validate_token("Enrollment code", ask("One-time code from Polaris", hidden=True, fallback="required"))
+    if not code:
+        raise ValueError("create a code on Polaris with polaris.py stars enroll STAR_ID")
+    openssl = shutil.which("openssl")
+    if not openssl:
+        raise ValueError("OpenSSL is required to enroll Star")
+
+    trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    trust.load_verify_locations(cadata=ca)
+    key = directory / "star.key"
+    with TemporaryDirectory(dir=directory) as temporary:
+        stage = Path(temporary)
+        staged_key, staged_cert, ca_file = stage / "star.key", stage / "star.crt", stage / "cert.crt"
+        key_args = ["-key", str(key)] if key.is_file() else ["-newkey", "rsa:2048", "-nodes", "-keyout", str(staged_key)]
+        request = subprocess.run(
+            [openssl, "req", "-new", "-subj", "/CN=Constellation Star", *key_args],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ).stdout
+        connection = http.client.HTTPSConnection(url.hostname, url.port or 8440, timeout=30, context=trust)
+        try:
+            connection.request("POST", "/v1/stars/enroll", body=request, headers={
+                "Authorization": f"Bearer {code}", "Content-Type": "application/pkcs10",
+            })
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    raise ValueError(f"Polaris enrollment returned HTTP {response.status}. Check the URL and one-time code.")
+                body = response.read(16_385)
+                if len(body) > 16_384:
+                    raise ValueError("Polaris enrollment response is too large")
+                result = json.loads(body)
+        finally:
+            connection.close()
+        if not isinstance(result, dict) or not isinstance(result.get("certificate"), str) or not isinstance(result.get("polaris_token"), str):
+            raise ValueError("invalid certificate or token in the enrollment response")
+        token = validate_token("POLARIS_TOKEN", result["polaris_token"])
+        if not token:
+            raise ValueError("Polaris did not return a shared token")
+        staged_cert.write_text(result["certificate"], encoding="ascii")
+        ca_file.write_text(ca, encoding="ascii")
+        subprocess.run(
+            [openssl, "verify", "-purpose", "sslserver", "-no-CApath", "-CAfile", str(ca_file), str(staged_cert)],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(staged_cert, key if key.is_file() else staged_key)
+        if staged_key.is_file():
+            write_config(key, staged_key.read_bytes())
+        write_config(directory / "star.crt", staged_cert.read_bytes(), mode=0o644)
+        write_config(directory / "cert.crt", ca, mode=0o644)
+    print(f"Enrolled Star with the Polaris CA. Saved its certificate and {directory / 'cert.crt'}.")
+    return token
+
+
 def write_config(path: Path, contents: str | bytes, *, mode: int = 0o600) -> None:
     with NamedTemporaryFile(dir=path.parent, mode="wb", delete=False) as temporary:
         staged = Path(temporary.name)
@@ -414,29 +491,50 @@ def configure_service(component: str, program: Path, scope: str) -> tuple[Path, 
     host = listen_address(default_host)
     port = listen_port("8450" if component == "star" else "8440")
     saved = read_credentials(env_file)
+    enrolled_token = ""
     if component == "polaris":
+        managed = shutil.which("openssl") is not None and ask("Use the Polaris CA for HTTPS and Star enrollment? (yes/no)", "yes") == "yes"
+        authority = directory / "cert.crt"
+        if managed:
+            cert_ip = local_ip if ipaddress.ip_address(host).is_unspecified else host
+            subprocess.run([sys.executable, str(program), "tls", "--ip", cert_ip], check=True)
+            print(f"Public CA certificate for Stars: {authority}")
         star_cert = directory / "star.crt"
         polaris_ca = directory / "polaris-ca.crt"
         existing_ca = polaris_ca if polaris_ca.is_file() else star_cert
-        ca_bundle = ask("CA bundle for Star certificates", str(existing_ca) if existing_ca.is_file() else "")
+        ca_bundle = ask("Additional CA bundle for existing Stars", str(existing_ca) if existing_ca.is_file() else "")
         args = ["serve"]
+        certs = authority.read_bytes().strip() if managed else b""
         if ca_bundle:
             ca_path = Path(ca_bundle).expanduser().absolute()
             ssl.create_default_context(cafile=ca_path)
-            if ca_path != polaris_ca:
-                write_config(polaris_ca, ca_path.read_bytes(), mode=0o644)
+            previous_certs = ca_path.read_bytes().strip()
+            certs = previous_certs if not certs or certs in previous_certs else certs + b"\n" + previous_certs
+        if certs:
+            write_config(polaris_ca, certs + b"\n", mode=0o644)
             args += ["--ca-bundle", str(polaris_ca)]
+        if managed:
+            args += ["--enroll", "--tls-cert", str(directory / "polaris.crt"), "--tls-key", str(directory / "polaris.key")]
+        else:
+            args += tls_options(host, local_ip, directory, component)
         keys = ("POLARIS_TOKEN", "POLARIS_ADMIN_TOKEN")
     else:
         ds4 = ask("DwarfStar4 URL", "http://127.0.0.1:8000")
         unsloth = ask("Unsloth Studio URL", "http://127.0.0.1:8888")
         args = ["--ds4-url", ds4, "--unsloth-url", unsloth]
         keys = ("POLARIS_TOKEN", "UNSLOTH_API_KEY", "DS4_API_KEY")
-        print("Use the POLARIS_TOKEN generated by Polaris in polaris.env.", file=sys.stderr)
-        if not saved.get("POLARIS_TOKEN"):
-            saved["POLARIS_TOKEN"] = polaris_token(directory)
-    args += ["--host", host, "--port", str(port), *tls_options(host, local_ip, directory, component)]
-    creds = {key: credential(key, saved, generate=component == "polaris") for key in keys}
+        ca = read_ca_certificate()
+        if ca:
+            enrolled_token = enroll_star(directory, ca)
+            args += ["--tls-cert", str(directory / "star.crt"), "--tls-key", str(directory / "star.key")]
+        else:
+            print("Use the POLARIS_TOKEN generated by Polaris in polaris.env.", file=sys.stderr)
+            if not saved.get("POLARIS_TOKEN"):
+                saved["POLARIS_TOKEN"] = polaris_token(directory)
+            args += tls_options(host, local_ip, directory, component)
+    args += ["--host", host, "--port", str(port)]
+    creds = {key: enrolled_token if key == "POLARIS_TOKEN" and enrolled_token
+             else credential(key, saved, generate=component == "polaris") for key in keys}
     write_config(env_file, "".join(f"{key}={json.dumps(value)}\n" for key, value in creds.items()))
     write_unit(unit, target, program, args, env_file)
     link_service(unit, link, replace_legacy=replace_legacy)
@@ -476,7 +574,7 @@ try:
     unit, previous_unit = configure_service(component, Path(sys.argv[2]), scope)
     if prepare_credentials(component, unit, scope):
         enable_service(unit, scope, previous_unit)
-except (OSError, ValueError, subprocess.CalledProcessError) as error:
+except (OSError, ValueError, http.client.HTTPException, subprocess.CalledProcessError) as error:
     sys.exit(f"Constellation: service setup failed: {error}")
 PY
 fi

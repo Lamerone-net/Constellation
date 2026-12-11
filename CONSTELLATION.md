@@ -1,7 +1,7 @@
 # Constellation — Project specification
 
 > Reference for developers and AI agents implementing the system.
-> Specification version 0.5 (draft), dated 2026-12-11.
+> Specification version 0.6 (draft), dated 2026-12-11.
 
 ---
 
@@ -334,6 +334,10 @@ Returns `{"status":"ok"}` without authentication for monitoring and reverse prox
 
 Base URL: `https://<polaris>:8441/v1`
 Authentication uses `Authorization: Bearer <star_token>` (§9).
+
+#### `POST /v1/stars/enroll`
+
+When managed HTTPS enrollment is enabled, this endpoint accepts a PEM certificate signing request as its body and a one-time bearer code from `polaris.py stars enroll STAR_ID`. The code is valid for 15 minutes and is bound to the Star's registered HTTPS IP address. Polaris specifies that IP in the server certificate and returns JSON with `certificate` and `polaris_token`. A successful issuance consumes the code. See the [installation guide](README.md#enroll-stars-with-the-shared-ca).
 
 #### `POST /v1/stars/register`
 The Star sends this request at startup. Re-registration is idempotent and updates its record.
@@ -832,6 +836,7 @@ with httpx.Client(base_url=POLARIS, headers=HEADERS, verify="ca.crt") as c:
 
 | Version | Date | Change |
 |---|---|---|
+| 0.6 | 2026-12-11 | Polaris-managed certificate authority and one-time HTTPS enrollment for Stars. |
 | 0.5 | 2026-12-11 | Single-file Polaris with the `stars.json` registry and Star availability checks. |
 | 0.4 | 2026-12-11 | One active backend per node, automatic backend discovery, and forwarding on `/v1/...`. |
 | 0.3 | 2026-12-11 | Single-file Star with a gateway for the native DwarfStar4 and Unsloth Studio APIs. |
