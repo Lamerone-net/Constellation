@@ -113,7 +113,12 @@ jobs:
 
           system_unit=/etc/systemd/system/constellation-star.service
           test ! -e "$system_unit" && test ! -L "$system_unit"
-          trap 'sudo -n rm -f -- "$system_unit"; rm -rf -- "$scratch"' EXIT
+          root_install="$scratch/root install"
+          cleanup_root_test() {
+              sudo -n rm -f -- "$system_unit" "$root_install"/{star.py,star.env,star.crt,star.key,constellation-star.service}
+              rm -rf -- "$scratch"
+          }
+          trap cleanup_root_test EXIT
           legacy_config="$scratch/legacy-config"
           legacy_star="$legacy_config/constellation/star"
           legacy_units="$legacy_config/systemd/user"
@@ -128,12 +133,12 @@ jobs:
           [Install]
           WantedBy=default.target
           EOF
-          root_install="$scratch/root install"
           sudo -n env "PATH=$PATH" "XDG_CONFIG_HOME=$legacy_config" "SYSTEMCTL_LOG=$SYSTEMCTL_LOG" \
             sh -c "$installer" constellation-install star --from . --dir "$root_install" --service </dev/null
           test -L "$system_unit"
           test "$(readlink "$system_unit")" = "$root_install/constellation-star.service"
-          cmp "$legacy_star/service.env" "$root_install/star.env"
+          sudo -n cmp "$legacy_star/service.env" "$root_install/star.env"
+          test "$(stat -c %a "$root_install/star.env")" = 600
           cmp "$legacy_star/tls.crt" "$root_install/star.crt"
           grep -Fx -- 'WantedBy=multi-user.target' "$system_unit"
           grep -F -- '"--port" "8457"' "$system_unit"
