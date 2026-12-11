@@ -33,7 +33,7 @@ cat cert.crt
 
 On the Star, run the installer. Paste the entire `cert.crt`, including its `BEGIN` and `END` lines. Enter the Polaris HTTPS URL with the IP used in its certificate, then enter the one-time code. The code is valid for 15 minutes. Star creates or reuses its local private key, receives a certificate signed for the IP entered in the registry, and saves the shared `POLARIS_TOKEN` in `star.env`.
 
-Use the same public `cert.crt` for every Star and a separate enrollment code for each one. Polaris trusts the CA, so you can add Stars without copying each node's server certificate to Polaris. Rerun a Star's installer and replace its service configuration to enroll an existing node.
+Use the same public `cert.crt` for every Star and a separate enrollment code for each one. Polaris trusts the CA, so you can add Stars without copying each node's server certificate to Polaris. When upgrading an existing Star, you can keep or reuse its service settings. The installer offers enrollment if its current certificate is still outside the shared CA.
 
 ### Set up a systemd service
 

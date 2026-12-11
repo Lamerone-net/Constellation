@@ -222,6 +222,16 @@ def polaris_token(directory: Path) -> str:
     return os.environ.get("POLARIS_TOKEN") or read_credentials(directory / "polaris.env").get("POLARIS_TOKEN", "")
 
 
+def update_credentials(env_file: Path, updates: dict[str, str]) -> None:
+    contents = env_file.read_text(encoding="utf-8") if env_file.is_file() else ""
+    kept = "".join(line for line in contents.splitlines(keepends=True)
+                   if line.partition("=")[0].strip() not in updates)
+    separator = "\n" if kept and not kept.endswith("\n") else ""
+    write_config(env_file, kept + separator + "".join(
+        f"{name}={json.dumps(value)}\n" for name, value in updates.items()
+    ))
+
+
 def prepare_credentials(component: str, unit: Path, scope: str) -> bool:
     env_file = unit.with_name(f"{component}.env")
     saved = read_credentials(env_file)
@@ -240,13 +250,7 @@ def prepare_credentials(component: str, unit: Path, scope: str) -> bool:
         updates["POLARIS_TOKEN"] = validate_token("POLARIS_TOKEN", token)
 
     if updates:
-        contents = env_file.read_text(encoding="utf-8") if env_file.is_file() else ""
-        kept = "".join(line for line in contents.splitlines(keepends=True)
-                       if line.partition("=")[0].strip() not in updates)
-        separator = "\n" if kept and not kept.endswith("\n") else ""
-        write_config(env_file, kept + separator + "".join(
-            f"{name}={json.dumps(value)}\n" for name, value in updates.items()
-        ))
+        update_credentials(env_file, updates)
     return True
 
 
@@ -389,9 +393,14 @@ def link_service(unit: Path, link: Path, *, replace_legacy: bool) -> None:
     print(f"Linked {link} to {unit}")
 
 
+def service_command(program: Path, args: list[str]) -> str:
+    return "ExecStart=" + " ".join(
+        json.dumps(unit_value(str(arg)).replace("$", "$$"), ensure_ascii=False)
+        for arg in (sys.executable, program, *args)
+    )
+
+
 def write_unit(unit: Path, target: str, program: Path, args: list[str], env_file: Path) -> None:
-    command = " ".join(json.dumps(unit_value(str(arg)).replace("$", "$$"), ensure_ascii=False)
-                       for arg in (sys.executable, program, *args))
     env_path = unit_value(str(env_file))
     write_config(unit, f"""[Unit]
 Description=Constellation {program.stem.capitalize()}
@@ -399,7 +408,7 @@ Description=Constellation {program.stem.capitalize()}
 [Service]
 Type=exec
 EnvironmentFile={env_path}
-ExecStart={command}
+{service_command(program, args)}
 Restart=on-failure
 RestartSec=5
 
@@ -410,12 +419,57 @@ WantedBy={target}
     print(f"Credentials are stored in {env_file}")
 
 
-def migrate_settings(legacy: str, program: Path, old_env: Path, env_file: Path) -> list[str]:
-    command = next((line[10:] for line in legacy.splitlines() if line.startswith("ExecStart=")), "")
-    parts = [arg.replace("%%", "%").replace("$$", "$") for arg in shlex.split(command)]
+def read_service_command(contents: str, program: Path) -> tuple[str, list[str]]:
+    command = next((line for line in contents.splitlines() if line.startswith("ExecStart=")), "")
+    parts = [arg.replace("%%", "%").replace("$$", "$") for arg in shlex.split(command.removeprefix("ExecStart="))]
     if len(parts) < 2 or Path(parts[1]).name != program.name:
         raise ValueError("could not read the previous service command")
-    args = parts[2:]
+    return command, parts[2:]
+
+
+def offer_star_enrollment(unit: Path, program: Path, env_file: Path) -> None:
+    if program.stem != "star":
+        return
+    contents = unit.read_text(encoding="utf-8")
+    try:
+        command, args = read_service_command(contents, program)
+    except ValueError:
+        return
+    tls_paths = {}
+    for index, arg in enumerate(args):
+        option, equals, value = arg.partition("=")
+        if option in {"--tls-cert", "--tls-key"} and (equals or index + 1 < len(args)):
+            tls_paths[option] = (index, bool(equals), value if equals else args[index + 1])
+
+    directory = program.parent
+    ca_file = directory / "cert.crt"
+    cert_option = tls_paths.get("--tls-cert")
+    openssl = shutil.which("openssl")
+    if openssl and ca_file.is_file() and cert_option and subprocess.run([
+        openssl, "verify", "-purpose", "sslserver", "-no-CApath", "-CAfile", str(ca_file), cert_option[2],
+    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        return
+
+    ca = read_ca_certificate()
+    if ca is None:
+        return
+    token = enroll_star(directory, ca)
+    for option, name in (("--tls-cert", "star.crt"), ("--tls-key", "star.key")):
+        path = str(directory / name)
+        if option not in tls_paths:
+            args.extend((option, path))
+        else:
+            index, equals, _ = tls_paths[option]
+            if equals:
+                args[index] = f"{option}={path}"
+            else:
+                args[index + 1] = path
+    update_credentials(env_file, {"POLARIS_TOKEN": token})
+    write_config(unit, contents.replace(command, service_command(program, args), 1), mode=0o644)
+
+
+def migrate_settings(legacy: str, program: Path, old_env: Path, env_file: Path) -> list[str]:
+    _, args = read_service_command(legacy, program)
     credentials = old_env.read_bytes()
     files = {
         "--registry": ("stars.json", 0o600),
@@ -474,6 +528,7 @@ def configure_service(component: str, program: Path, scope: str) -> tuple[Path, 
             if ask("Replace the existing service configuration? (yes/no)", "no") != "yes":
                 if f"WantedBy={previous_target}\n" in current:
                     write_config(unit, current.replace(f"WantedBy={previous_target}\n", f"WantedBy={target}\n", 1), mode=0o644)
+                offer_star_enrollment(unit, program, env_file)
                 link_service(unit, link, replace_legacy=False)
                 print(f"Kept the existing service settings at {unit}")
                 return unit, previous_unit
@@ -481,6 +536,7 @@ def configure_service(component: str, program: Path, scope: str) -> tuple[Path, 
     if legacy is not None and ask("Reuse the existing service settings? (yes/no)", "yes") == "yes":
         args = migrate_settings(legacy, program, old_env, env_file)
         write_unit(unit, target, program, args, env_file)
+        offer_star_enrollment(unit, program, env_file)
         link_service(unit, link, replace_legacy=replace_legacy)
         return unit, previous_unit
 

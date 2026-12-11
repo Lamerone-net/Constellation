@@ -72,8 +72,9 @@ class EnrollmentTest(unittest.TestCase):
                 self.assertEqual(401, self.request(port, context, csr, stale)[0])
                 if sys.platform.startswith("linux"):
                     subprocess.run(cli + ["stars", "set", "node-2", "127.0.0.2"], check=True)
-                    code = subprocess.check_output(cli + ["stars", "enroll", "node-2"], text=True).strip()
-                    self.install_star(path, ca, port, code)
+                    for mode in ("fresh", "legacy", "keep"):
+                        code = subprocess.check_output(cli + ["stars", "enroll", "node-2"], text=True).strip()
+                        self.install_star(path, ca, port, code, mode)
             finally:
                 process.terminate()
                 process.wait(timeout=10)
@@ -104,24 +105,54 @@ class EnrollmentTest(unittest.TestCase):
         finally:
             connection.close()
 
-    def install_star(self, path: Path, ca: Path, port: int, code: str) -> None:
-        fake_bin = path / "fake-bin"
+    def install_star(self, path: Path, ca: Path, port: int, code: str, mode: str) -> None:
+        fake_bin = path / f"{mode}-bin"
         fake_bin.mkdir()
         systemctl = fake_bin / "systemctl"
         systemctl.write_text("#!/bin/sh\nexit 1\n", encoding="ascii")
         systemctl.chmod(0o755)
-        install = path / "enrolled-star"
-        config = path / "config"
-        answers = f"127.0.0.2\n8450\n\n\n{ca.read_text()}https://127.0.0.1:{port}\n{code}\n\n\n"
+        install = path / f"enrolled-{mode}"
+        config = path / f"{mode}-config"
+        link = config / "systemd" / "user" / "constellation-star.service"
+        unit = install / link.name
+        if mode == "fresh":
+            answers = f"127.0.0.2\n8450\n\n\n{ca.read_text()}https://127.0.0.1:{port}\n{code}\n\n\n"
+        else:
+            link.parent.mkdir(parents=True)
+            if mode == "legacy":
+                env_file = config / "constellation" / "star" / "service.env"
+                service = link
+            else:
+                env_file = install / "star.env"
+                service = unit
+                link.symlink_to(unit)
+            env_file.parent.mkdir(parents=True)
+            env_file.write_text('POLARIS_TOKEN="old-token"\nUNSLOTH_API_KEY="test-studio"\n', encoding="ascii")
+            service.write_text(
+                f"[Service]\nEnvironmentFile={env_file}\n"
+                f'ExecStart="{sys.executable}" "{install / "star.py"}" "--host" "127.0.0.2" "--port" "8457"\n'
+                "RestartSec=42\n\n[Install]\nWantedBy=default.target\n",
+                encoding="utf-8",
+            )
+            answers = f"\n{ca.read_text()}https://127.0.0.1:{port}\n{code}\n"
         env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}", "XDG_CONFIG_HOME": str(config)}
-        subprocess.run([
+        command = [
             "sh", str(PROJECT / "install.sh"), "star", "--from", str(PROJECT), "--dir", str(install),
             "--service", "--service-scope", "user",
-        ], input=answers, text=True, env=env, check=True)
+        ]
+        output = subprocess.run(command, input=answers, text=True, env=env, check=True, capture_output=True)
+        self.assertIn("Paste Polaris's cert.crt", output.stderr)
         self.assertEqual(ca.read_bytes(), (install / "cert.crt").read_bytes())
         self.assertIn('POLARIS_TOKEN="test-shared"', (install / "star.env").read_text())
+        if mode != "fresh":
+            self.assertIn('UNSLOTH_API_KEY="test-studio"', (install / "star.env").read_text())
+            self.assertIn('"--port" "8457"', unit.read_text())
+        if mode == "keep":
+            self.assertIn("RestartSec=42", unit.read_text())
+            reinstall = subprocess.run(command, input="\n", text=True, env=env, check=True, capture_output=True)
+            self.assertNotIn("Paste Polaris's cert.crt", reinstall.stderr)
         self.assertEqual(0o600, (install / "star.key").stat().st_mode & 0o777)
-        self.assertTrue((config / "systemd" / "user" / "constellation-star.service").is_symlink())
+        self.assertTrue(link.is_symlink())
         ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(install / "star.crt", install / "star.key")
         subprocess.run([
             "openssl", "verify", "-CAfile", str(ca), "-purpose", "sslserver", "-verify_ip", "127.0.0.2",
