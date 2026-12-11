@@ -22,6 +22,11 @@ dist/
 *.pem
 *.pfx
 *.p12
+polaris.env
+star.env
+polaris.crt
+polaris-ca.crt
+star.crt
 /certs/
 
 # Registry and runtime data
@@ -35,6 +40,9 @@ stars*.json.lock
 *.sqlite*
 *.log
 /data/
+/polaris.py
+/star.py
+/constellation-*.service
 
 # Editor and operating system
 .idea/

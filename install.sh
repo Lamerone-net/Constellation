@@ -3,14 +3,15 @@ set -eu
 
 usage() {
     cat <<'EOF'
-Usage: sh install.sh {polaris|star} [--prefix DIR] [--ref REF | --from REPO] [--service | --no-service]
+Usage: sh install.sh {polaris|star} [--dir DIR] [--ref REF | --from REPO] [--service | --no-service] [--service-scope SCOPE]
 
-  --prefix DIR   Installation directory (default: $HOME/.local)
+  --dir DIR      Installation directory (default: $HOME/constellation)
   --ref REF      GitHub branch, tag, or commit (default: main)
   --from REPO    Install from a local repository checkout
-  --service      Configure a systemd user service even without a terminal
-  --no-service   Install the command only
-                 With a terminal, service setup runs by default
+  --service              Configure a systemd service even without a terminal
+  --no-service           Install the command only
+  --service-scope SCOPE  auto, system, or user (default: auto)
+                         With a terminal, service setup runs by default
 EOF
 }
 
@@ -25,30 +26,33 @@ case "${1:-}" in
     *) usage >&2; exit 2 ;;
 esac
 
-prefix=${HOME:+$HOME/.local}
+install_dir=${HOME:+$HOME/constellation}
 ref=main
 source_repo=
 ref_selected=false
 service_mode=auto
+service_scope=auto
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --prefix|--ref|--from) [ "$#" -ge 2 ] && [ -n "$2" ] || fail "missing value for $1" ;;
+        --dir|--prefix|--ref|--from|--service-scope) [ "$#" -ge 2 ] && [ -n "$2" ] || fail "missing value for $1" ;;
         --service) service_mode=yes; shift; continue ;;
         --no-service) service_mode=no; shift; continue ;;
         -h|--help) usage; exit 0 ;;
         *) fail "unknown option: $1" ;;
     esac
     case "$1" in
-        --prefix) prefix=$2 ;;
+        --dir|--prefix) install_dir=$2 ;;
         --ref) ref=$2; ref_selected=true ;;
         --from) source_repo=$2 ;;
+        --service-scope) service_scope=$2 ;;
     esac
     shift 2
 done
 
-case "$prefix" in
+[ -n "$install_dir" ] || fail 'set HOME or pass --dir'
+case "$install_dir" in
     /*) ;;
-    *) fail 'set HOME or pass an absolute path to --prefix' ;;
+    *) install_dir="$(pwd)/$install_dir" ;;
 esac
 case "$ref" in
     ''|/*|*/|*..*|*[!A-Za-z0-9_./-]*) fail 'invalid Git reference' ;;
@@ -56,6 +60,10 @@ esac
 if [ -n "$source_repo" ] && [ "$ref_selected" = true ]; then
     fail 'choose either --ref or --from'
 fi
+case "$service_scope" in
+    auto|system|user) ;;
+    *) fail 'service scope must be auto, system, or user' ;;
+esac
 command -v python3 >/dev/null 2>&1 || fail 'Python 3.11 or later must be on PATH as python3'
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || fail 'Python 3.11 or later is required'
 
@@ -65,19 +73,10 @@ if [ -n "$source_repo" ]; then
     [ -f "$source_repo/$source_path" ] || fail "missing file: $source_repo/$source_path"
 fi
 
-mkdir -p -- "$prefix"
-prefix=$(cd "$prefix" && pwd -P)
-app_dir="$prefix/share/constellation/$component"
-program="$app_dir/$component.py"
-launcher="$prefix/bin/$component"
-if [ -e "$launcher" ] || [ -L "$launcher" ]; then
-    if [ ! -L "$launcher" ] || [ "$(readlink "$launcher")" != "$program" ]; then
-        fail "the command $launcher already exists and belongs to another installation"
-    fi
-fi
-
-mkdir -p -- "$app_dir" "$prefix/bin"
-stage=$(mktemp "$app_dir/.$component.XXXXXX")
+mkdir -p -- "$install_dir"
+install_dir=$(cd "$install_dir" && pwd -P)
+program="$install_dir/$component.py"
+stage=$(mktemp "$install_dir/.$component.XXXXXX")
 trap 'rm -f -- "$stage"' 0
 trap 'exit 1' HUP INT TERM
 
@@ -109,18 +108,16 @@ PY
 chmod 755 "$stage"
 [ ! -d "$program" ] || fail "invalid destination: $program"
 mv -fT -- "$stage" "$program"
-if [ ! -L "$launcher" ]; then
-    ln -sT -- "$program" "$launcher"
-fi
-printf 'Installed %s\nTo get started: %s --help\n' "$component" "$launcher"
+printf 'Installed %s\nTo get started: %s --help\n' "$program" "$program"
 
 if [ "$service_mode" = yes ] || { [ "$service_mode" = auto ] && [ -t 0 ]; }; then
-    python3 - "$component" "$program" 3<&0 <<'PY'
+    python3 - "$component" "$program" "$service_scope" 3<&0 <<'PY'
 import getpass
 import ipaddress
 import json
 import os
 import secrets
+import shlex
 import shutil
 import socket
 import ssl
@@ -205,10 +202,10 @@ def credential(name: str, saved: dict[str, str], *, generate: bool = False) -> s
     return value or (secrets.token_urlsafe(32) if generate else "")
 
 
-def tls_options(host: str, local_ip: str, config: Path, component: str) -> list[str]:
+def tls_options(host: str, local_ip: str, directory: Path, component: str) -> list[str]:
     if ipaddress.ip_address(host).is_loopback:
         return []
-    default_cert, default_key = config / "tls.crt", config / "tls.key"
+    default_cert, default_key = directory / f"{component}.crt", directory / f"{component}.key"
     cert = Path(ask("TLS certificate", str(default_cert))).expanduser().absolute()
     key = Path(ask("TLS private key", str(default_key))).expanduser().absolute()
     if (cert, key) == (default_cert, default_key) and not (cert.exists() or key.exists()):
@@ -216,9 +213,9 @@ def tls_options(host: str, local_ip: str, config: Path, component: str) -> list[
         if openssl is None:
             raise ValueError("install OpenSSL to generate a certificate or provide an existing TLS certificate and key")
         certificate_ip = local_ip if ipaddress.ip_address(host).is_unspecified else host
-        with TemporaryDirectory(dir=config) as directory:
-            staged_cert = Path(directory) / "tls.crt"
-            staged_key = Path(directory) / "tls.key"
+        with TemporaryDirectory(dir=directory) as staged:
+            staged_cert = Path(staged) / "tls.crt"
+            staged_key = Path(staged) / "tls.key"
             subprocess.run([
                 openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "365",
                 "-subj", f"/CN=Constellation {component}", "-addext", f"subjectAltName=IP:{certificate_ip}",
@@ -229,14 +226,17 @@ def tls_options(host: str, local_ip: str, config: Path, component: str) -> list[
             staged_cert.replace(cert)
         print(f"Created a self-signed certificate for {certificate_ip} at {cert}")
     ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)
-    return ["--tls-cert", str(cert), "--tls-key", str(key)]
+    for source, destination, mode in ((cert, default_cert, 0o644), (key, default_key, 0o600)):
+        if source != destination:
+            write_config(destination, source.read_bytes(), mode=mode)
+    return ["--tls-cert", str(default_cert), "--tls-key", str(default_key)]
 
 
-def write_config(path: Path, contents: str, *, mode: int = 0o600) -> None:
-    with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as temporary:
+def write_config(path: Path, contents: str | bytes, *, mode: int = 0o600) -> None:
+    with NamedTemporaryFile(dir=path.parent, mode="wb", delete=False) as temporary:
         staged = Path(temporary.name)
         try:
-            temporary.write(contents)
+            temporary.write(contents.encode("utf-8") if isinstance(contents, str) else contents)
             os.fchmod(temporary.fileno(), mode)
             temporary.close()
             staged.replace(path)
@@ -250,56 +250,28 @@ def unit_value(value: str) -> str:
     return value.replace("%", "%%")
 
 
-def configure_service(component: str, program: Path) -> Path:
-    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    if not config_home.is_absolute():
-        config_home = Path.home() / ".config"
-    config_home = config_home.resolve()
-    config = config_home / "constellation" / component
-    env_file = config / "service.env"
-    unit = config_home / "systemd" / "user" / f"constellation-{component}.service"
-    if unit.is_file() and ask("Replace the existing service configuration? (yes/no)", "no") != "yes":
-        print(f"Kept the existing service configuration at {unit}")
-        return unit
-
-    local_ip = detect_local_ip()
-    default_host = local_ip if shutil.which("openssl") or (config / "tls.crt").is_file() else "127.0.0.1"
-    if default_host != local_ip:
-        print(f"Detected {local_ip}. The default is loopback until a TLS certificate is available.")
-    host = listen_address(default_host)
-    port = listen_port("8450" if component == "star" else "8440")
-    config.mkdir(parents=True, exist_ok=True, mode=0o700)
-    saved = read_credentials(env_file)
-    if component == "polaris":
-        star_config = config.parent / "star"
-        star_token = read_credentials(star_config / "service.env").get("POLARIS_TOKEN")
-        if star_token and not os.environ.get("POLARIS_TOKEN"):
-            saved.setdefault("POLARIS_TOKEN", star_token)
-        registry = Path(ask("Node registry", str(program.with_name("stars.json")))).expanduser().resolve()
-        star_cert = star_config / "tls.crt"
-        ca_bundle = ask("CA bundle for Star certificates", str(star_cert) if star_cert.is_file() else "")
-        args = ["--registry", str(registry), "serve"]
-        if ca_bundle:
-            ca_path = Path(ca_bundle).expanduser().absolute()
-            ssl.create_default_context(cafile=ca_path)
-            args += ["--ca-bundle", str(ca_path)]
-        keys = ("POLARIS_TOKEN", "POLARIS_ADMIN_TOKEN")
-        required_token = "POLARIS_ADMIN_TOKEN"
+def link_service(unit: Path, link: Path, *, replace_legacy: bool) -> None:
+    if link.is_symlink() and link.resolve() == unit:
+        return
+    if (link.exists() or link.is_symlink()) and not replace_legacy:
+        raise ValueError(f"{link} belongs to a different installation")
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if replace_legacy:
+        with TemporaryDirectory(dir=link.parent) as directory:
+            staged = Path(directory) / unit.name
+            staged.symlink_to(unit)
+            staged.replace(link)
     else:
-        ds4 = ask("DwarfStar4 URL", "http://127.0.0.1:8000")
-        unsloth = ask("Unsloth Studio URL", "http://127.0.0.1:8888")
-        args = ["--ds4-url", ds4, "--unsloth-url", unsloth]
-        keys = ("POLARIS_TOKEN", "UNSLOTH_API_KEY", "DS4_API_KEY")
-        required_token = "POLARIS_TOKEN"
-    args += ["--host", host, "--port", str(port), *tls_options(host, local_ip, config, component)]
-    creds = {key: credential(key, saved, generate=key == required_token) for key in keys}
+        link.symlink_to(unit)
+    print(f"Linked {link} to {unit}")
+
+
+def write_unit(unit: Path, target: str, program: Path, args: list[str], env_file: Path) -> None:
     command = " ".join(json.dumps(unit_value(str(arg)).replace("$", "$$"), ensure_ascii=False)
                        for arg in (sys.executable, program, *args))
     env_path = unit_value(str(env_file))
-    unit.parent.mkdir(parents=True, exist_ok=True)
-    write_config(env_file, "".join(f"{key}={json.dumps(value)}\n" for key, value in creds.items()))
     write_config(unit, f"""[Unit]
-Description=Constellation {component.capitalize()}
+Description=Constellation {program.stem.capitalize()}
 
 [Service]
 Type=exec
@@ -309,31 +281,157 @@ Restart=on-failure
 RestartSec=5
 
 [Install]
-WantedBy=default.target
+WantedBy={target}
 """, mode=0o644)
     print(f"Created {unit}")
     print(f"Credentials are stored in {env_file}")
+
+
+def migrate_settings(legacy: str, program: Path, old_env: Path, env_file: Path) -> list[str]:
+    command = next((line[10:] for line in legacy.splitlines() if line.startswith("ExecStart=")), "")
+    parts = [arg.replace("%%", "%").replace("$$", "$") for arg in shlex.split(command)]
+    if len(parts) < 2 or Path(parts[1]).name != program.name:
+        raise ValueError("could not read the previous service command")
+    args = parts[2:]
+    credentials = old_env.read_bytes()
+    files = {
+        "--registry": ("stars.json", 0o600),
+        "--tls-cert": (f"{program.stem}.crt", 0o644),
+        "--tls-key": (f"{program.stem}.key", 0o600),
+        "--ca-bundle": (f"{program.stem}-ca.crt", 0o644),
+    }
+    copies = []
+    for flag, (name, mode) in files.items():
+        if flag not in args:
+            continue
+        index = args.index(flag) + 1
+        if index == len(args):
+            raise ValueError(f"missing {flag} in the previous service command")
+        source, destination = Path(args[index]), program.with_name(name)
+        if source != destination and (flag != "--registry" or source.exists()) and not destination.exists():
+            copies.append((destination, source.read_bytes(), mode))
+        args[index] = str(destination)
+    for destination, contents, mode in copies:
+        write_config(destination, contents, mode=mode)
+    if not env_file.exists():
+        write_config(env_file, credentials)
+    return args
+
+
+def configure_service(component: str, program: Path, scope: str) -> tuple[Path, Path | None]:
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    if not config_home.is_absolute():
+        config_home = Path.home() / ".config"
+    config_home = config_home.resolve()
+    directory = program.parent
+    old_env = config_home / "constellation" / component / "service.env"
+    env_file = directory / f"{component}.env"
+    user_unit = config_home / "systemd" / "user" / f"constellation-{component}.service"
+    unit = directory / user_unit.name
+    link = Path("/etc/systemd/system") / unit.name if scope == "system" else user_unit
+    previous_unit = user_unit if scope == "system" and user_unit.is_file() else None
+    target = "multi-user.target" if scope == "system" else "default.target"
+    legacy = None
+    if not unit.exists() and old_env.is_file():
+        candidate = link if link.is_file() and not link.is_symlink() else previous_unit
+        if candidate is not None:
+            previous_config = candidate.read_text(encoding="utf-8")
+            if f"EnvironmentFile={unit_value(str(old_env))}\n" in previous_config:
+                legacy = previous_config
+    replace_legacy = legacy is not None and link.is_file() and not link.is_symlink()
+    if (link.exists() or link.is_symlink()) and not (link.is_symlink() and link.resolve() == unit) and not replace_legacy:
+        raise ValueError(f"{link} belongs to a different installation")
+
+    if unit.is_file():
+        current = unit.read_text(encoding="utf-8")
+        previous_target = "default.target" if scope == "system" else "multi-user.target"
+        if (
+            f"WantedBy={target}\n" in current or f"WantedBy={previous_target}\n" in current
+        ):
+            if ask("Replace the existing service configuration? (yes/no)", "no") != "yes":
+                if f"WantedBy={previous_target}\n" in current:
+                    write_config(unit, current.replace(f"WantedBy={previous_target}\n", f"WantedBy={target}\n", 1), mode=0o644)
+                link_service(unit, link, replace_legacy=False)
+                print(f"Kept the existing service settings at {unit}")
+                return unit, previous_unit
+
+    if legacy is not None and ask("Reuse the existing service settings? (yes/no)", "yes") == "yes":
+        args = migrate_settings(legacy, program, old_env, env_file)
+        write_unit(unit, target, program, args, env_file)
+        link_service(unit, link, replace_legacy=replace_legacy)
+        return unit, previous_unit
+
+    local_ip = detect_local_ip()
+    default_host = local_ip if shutil.which("openssl") or (directory / f"{component}.crt").is_file() else "127.0.0.1"
+    if default_host != local_ip:
+        print(f"Detected {local_ip}. The default is loopback until a TLS certificate is available.")
+    host = listen_address(default_host)
+    port = listen_port("8450" if component == "star" else "8440")
+    saved = read_credentials(env_file)
+    if component == "polaris":
+        star_token = read_credentials(directory / "star.env").get("POLARIS_TOKEN")
+        if star_token and not os.environ.get("POLARIS_TOKEN"):
+            saved.setdefault("POLARIS_TOKEN", star_token)
+        star_cert = directory / "star.crt"
+        polaris_ca = directory / "polaris-ca.crt"
+        existing_ca = polaris_ca if polaris_ca.is_file() else star_cert
+        ca_bundle = ask("CA bundle for Star certificates", str(existing_ca) if existing_ca.is_file() else "")
+        args = ["serve"]
+        if ca_bundle:
+            ca_path = Path(ca_bundle).expanduser().absolute()
+            ssl.create_default_context(cafile=ca_path)
+            if ca_path != polaris_ca:
+                write_config(polaris_ca, ca_path.read_bytes(), mode=0o644)
+            args += ["--ca-bundle", str(polaris_ca)]
+        keys = ("POLARIS_TOKEN", "POLARIS_ADMIN_TOKEN")
+        required_token = "POLARIS_ADMIN_TOKEN"
+    else:
+        ds4 = ask("DwarfStar4 URL", "http://127.0.0.1:8000")
+        unsloth = ask("Unsloth Studio URL", "http://127.0.0.1:8888")
+        args = ["--ds4-url", ds4, "--unsloth-url", unsloth]
+        keys = ("POLARIS_TOKEN", "UNSLOTH_API_KEY", "DS4_API_KEY")
+        required_token = "POLARIS_TOKEN"
+    args += ["--host", host, "--port", str(port), *tls_options(host, local_ip, directory, component)]
+    creds = {key: credential(key, saved, generate=key == required_token) for key in keys}
+    write_config(env_file, "".join(f"{key}={json.dumps(value)}\n" for key, value in creds.items()))
+    write_unit(unit, target, program, args, env_file)
+    link_service(unit, link, replace_legacy=replace_legacy)
     if component == "polaris" and not creds["POLARIS_TOKEN"]:
-        print("Set POLARIS_TOKEN to the Star's token in service.env to enable node probes.")
-    return unit
+        print(f"Set POLARIS_TOKEN to the Star's token in {env_file} to enable node probes.")
+    return unit, previous_unit
 
 
-def enable_service(unit: Path) -> None:
+def enable_service(unit: Path, scope: str, previous_unit: Path | None) -> None:
     systemctl = shutil.which("systemctl")
-    if systemctl is None or subprocess.run([systemctl, "--user", "daemon-reload"]).returncode:
-        print(f"The systemd user manager is unavailable. When available, run: systemctl --user enable --now {unit.name}")
+    scope_option = f"--{scope}"
+    if systemctl is None or subprocess.run([systemctl, scope_option, "daemon-reload"]).returncode:
+        print(f"The systemd {scope} manager is unavailable. When available, run: systemctl {scope_option} enable --now {unit.name}")
         return
-    active = subprocess.run([systemctl, "--user", "is-active", "--quiet", unit.name]).returncode == 0
-    subprocess.run([systemctl, "--user", "enable", "--now", unit.name], check=True)
+    if previous_unit is not None and any(
+        subprocess.run([systemctl, "--user", check, "--quiet", previous_unit.name],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        for check in ("is-active", "is-enabled")
+    ):
+        if ask("Stop and disable the existing user service? (yes/no)", "yes") != "yes":
+            print(f"The system unit is ready at {unit}. Stop and disable the user service before enabling it.")
+            return
+        subprocess.run([systemctl, "--user", "disable", "--now", previous_unit.name], check=True)
+    active = subprocess.run([systemctl, scope_option, "is-active", "--quiet", unit.name]).returncode == 0
+    subprocess.run([systemctl, scope_option, "enable", "--now", unit.name], check=True)
     if active:
-        subprocess.run([systemctl, "--user", "restart", unit.name], check=True)
-    print(f"Enabled and started {unit.name}")
+        subprocess.run([systemctl, scope_option, "restart", unit.name], check=True)
+    print(f"Enabled and started {unit.name} as a {scope} service")
 
 
 sys.stdin = os.fdopen(3, encoding="utf-8")
 try:
-    unit = configure_service(sys.argv[1], Path(sys.argv[2]))
-    enable_service(unit)
+    scope = sys.argv[3]
+    if scope == "auto":
+        scope = "system" if os.geteuid() == 0 else "user"
+    if scope == "system" and os.geteuid() != 0:
+        raise ValueError("run the installer as root to configure a system service")
+    unit, previous_unit = configure_service(sys.argv[1], Path(sys.argv[2]), scope)
+    enable_service(unit, scope, previous_unit)
 except (OSError, ValueError, subprocess.CalledProcessError) as error:
     sys.exit(f"Constellation: service setup failed: {error}")
 PY

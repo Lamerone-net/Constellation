@@ -16,22 +16,24 @@ installer=$(wget -qO- https://raw.githubusercontent.com/Lamerone-net/Constellati
 installer=$(wget -qO- https://raw.githubusercontent.com/Lamerone-net/Constellation/main/install.sh) && sh -c "$installer" constellation-install polaris
 ```
 
-The installer downloads the selected component's Python file to `~/.local/share/constellation/` and creates its command in `~/.local/bin` using your regular user account. Run the command by its full path if `~/.local/bin` is outside your `PATH`. Use `--prefix /path` to change the installation directory or `--ref TAG_OR_COMMIT` to select the Python file version. Run the installer again to update the program while preserving the local registry.
+The installer keeps the executable Python file and all component configuration in `~/constellation`. It creates this directory if needed. Use `--dir /path` to choose another directory, or `--dir .` to install in the current directory. Use `--ref TAG_OR_COMMIT` to select a Python file version. Run the installer again to update the program while preserving the existing configuration and registry.
 
-### Set up a systemd user service
+### Set up a systemd service
 
 In a terminal, the installer prompts for a listen address, port, and component settings. Press Enter to accept each default. It proposes the detected LAN IP and port `8450` for Star or `8440` for Polaris. For a LAN listener, provide a matching certificate and key or press Enter to generate a self-signed certificate with OpenSSL. The address defaults to loopback when a local IP or TLS setup is unavailable.
 
-The installer stores credentials in `~/.config/constellation/<component>/service.env` with permissions `0600`. It generates `POLARIS_TOKEN` for Star and `POLARIS_ADMIN_TOKEN` for Polaris when those values are absent. When installing on separate hosts, set the same `POLARIS_TOKEN` in both services. If Star uses a self-signed certificate, copy its public `tls.crt` to the Polaris host and provide its path when asked for the CA bundle. Keep `tls.key` on the Star host. Set `UNSLOTH_API_KEY` if you use Unsloth Studio.
+The installation directory contains `star.env` or `polaris.env` with permissions `0600`. The installer generates `POLARIS_TOKEN` for Star and `POLARIS_ADMIN_TOKEN` for Polaris when those values are absent. When installing on separate hosts, set the same `POLARIS_TOKEN` in both services. If Star uses a self-signed certificate, copy its public `star.crt` to the Polaris host and provide its path when asked for the CA bundle. Keep `star.key` on the Star host. Set `UNSLOTH_API_KEY` if you use Unsloth Studio.
 
-The installer enables and starts `constellation-star.service` or `constellation-polaris.service` when the systemd user manager is available. Use `--no-service` for a command-only install or `--service` to run setup without a terminal, with defaults on end of input. The first rerun keeps the existing service settings by default.
+The installer writes `constellation-star.service` or `constellation-polaris.service` in the installation directory. As root, it links the file from `/etc/systemd/system` and enables it at boot. As a regular user, it links it from the systemd user unit directory. Use `--service-scope user` to explicitly choose the user manager or `--service-scope system` as root. `--no-service` installs the program only. `--service` runs setup without a terminal and uses the defaults on end of input.
 
 ```bash
-systemctl --user status constellation-star.service
-systemctl --user status constellation-polaris.service
+systemctl status constellation-star.service
+systemctl status constellation-polaris.service
 ```
 
-The services start with the user's systemd session. To run them after logout and from boot, enable lingering for the installation user with `loginctl enable-linger "$USER"`.
+For user services, add `--user` to the status commands. A user service starts with the user's systemd session. To run it after logout and from boot, enable lingering with `loginctl enable-linger "$USER"`.
+
+If an older installer created a user unit under root and could not connect to the user manager, rerun the installer as root. Accept the default to copy the existing certificate, credentials, and registry to the new directory. If the previous user unit was active or enabled, the installer asks before switching it off.
 
 To install from a local checkout, run either command from the repository root.
 
@@ -56,7 +58,7 @@ Pass credentials through the environment. Across hosts, use HTTPS with certifica
 Start `ds4-server` or Unsloth Studio and load a model. The default endpoints are `http://127.0.0.1:8000` and `http://127.0.0.1:8888`. Override them with `--ds4-url` and `--unsloth-url`.
 
 ```bash
-star
+~/constellation/star.py
 # From a repository checkout on Windows or Linux
 python src/star/star.py
 ```
@@ -72,9 +74,9 @@ curl -H "Authorization: Bearer $POLARIS_TOKEN" http://127.0.0.1:8450/v1/status
 This example uses a Star running on the same host. For a LAN node, specify its IP address and use the default HTTPS scheme.
 
 ```bash
-polaris stars set local 127.0.0.1 --port 8450 --scheme http
-polaris stars list
-polaris serve
+~/constellation/polaris.py stars set local 127.0.0.1 --port 8450 --scheme http
+~/constellation/polaris.py stars list
+~/constellation/polaris.py serve
 ```
 
 From a repository checkout, run the subcommands with `python src/polaris/polaris.py`. The first `stars set` creates `stars.json` next to `polaris.py`. Pass `--registry PATH` before the subcommand to select a different file. Git ignores the local registry. The [example registry](src/polaris/stars.example.json) shows its format.
@@ -90,14 +92,14 @@ The response lists each configured node and its probe result. Both programs expo
 To start the programs manually instead of using the service, start the gateway on the Star node with its certificate and key.
 
 ```bash
-star --host 0.0.0.0 --tls-cert ./star.crt --tls-key ./star.key
+~/constellation/star.py --host 0.0.0.0 --tls-cert ./star.crt --tls-key ./star.key
 ```
 
 On the Polaris server, replace `192.0.2.10` with the Star's IP address and provide the CA that issued its certificate.
 
 ```bash
-polaris stars set spark-01 192.0.2.10 --port 8450
-polaris serve --ca-bundle ./ca.crt
+~/constellation/polaris.py stars set spark-01 192.0.2.10 --port 8450
+~/constellation/polaris.py serve --ca-bundle ./ca.crt
 ```
 
 These commands bind the Polaris API to loopback. To query it from another machine, start Polaris with `--host 0.0.0.0 --tls-cert ./polaris.crt --tls-key ./polaris.key` as well, then use its HTTPS URL.

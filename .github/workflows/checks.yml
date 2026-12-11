@@ -57,12 +57,12 @@ jobs:
           prefix=$(mktemp -d)
           trap 'rm -rf -- "$prefix"' EXIT
           sh -n install.sh
-          sh install.sh polaris --from . --prefix "$prefix"
-          sh install.sh star --from . --prefix "$prefix"
-          "$prefix/bin/star" --help
-          "$prefix/bin/polaris" stars set demo 127.0.0.1 --scheme http
-          sh install.sh polaris --from . --prefix "$prefix"
-          python -c 'import json, sys; assert json.load(open(sys.argv[1]))["stars"][0]["star_id"] == "demo"' "$prefix/share/constellation/polaris/stars.json"
+          sh install.sh polaris --from . --dir "$prefix" --no-service
+          sh install.sh star --from . --dir "$prefix" --no-service
+          "$prefix/star.py" --help
+          "$prefix/polaris.py" stars set demo 127.0.0.1 --scheme http
+          sh install.sh polaris --from . --dir "$prefix" --no-service
+          python -c 'import json, sys; assert json.load(open(sys.argv[1]))["stars"][0]["star_id"] == "demo"' "$prefix/stars.json"
 
       - name: Check systemd service defaults
         if: runner.os == 'Linux'
@@ -72,13 +72,19 @@ jobs:
           trap 'rm -rf -- "$scratch"' EXIT
           mkdir "$scratch/bin"
           printf '#!/bin/sh\nprintf "192.0.2.1 dev eth0 src 192.0.2.20\\n"\n' > "$scratch/bin/ip"
-          printf '#!/bin/sh\nexit 1\n' > "$scratch/bin/systemctl"
+          cat > "$scratch/bin/systemctl" <<'SH'
+          #!/bin/sh
+          printf '%s\n' "$*" >> "$SYSTEMCTL_LOG"
+          case "$2" in is-active|is-enabled) exit 1 ;; esac
+          SH
           chmod +x "$scratch/bin/ip" "$scratch/bin/systemctl"
           export PATH="$scratch/bin:$PATH"
           export XDG_CONFIG_HOME="$scratch/config"
+          export SYSTEMCTL_LOG="$scratch/systemctl.log"
+          export TEST_INSTALL_DIR="$scratch/install area"
           installer=$(cat install.sh)
-          sh -c "$installer" constellation-install star --from . --prefix "$scratch" --service </dev/null
-          sh -c "$installer" constellation-install polaris --from . --prefix "$scratch" --service </dev/null
+          sh -c "$installer" constellation-install star --from . --dir "$TEST_INSTALL_DIR" --service --service-scope user </dev/null
+          sh -c "$installer" constellation-install polaris --from . --dir "$TEST_INSTALL_DIR" --service --service-scope user </dev/null
           python - <<'PY'
           import json
           import os
@@ -87,16 +93,48 @@ jobs:
           from pathlib import Path
 
           config = Path(os.environ['XDG_CONFIG_HOME'])
+          install = Path(os.environ['TEST_INSTALL_DIR'])
           tokens = []
           for name, port in [('star', '8450'), ('polaris', '8440')]:
-              unit = (config / 'systemd' / 'user' / f'constellation-{name}.service').read_text()
+              link = config / 'systemd' / 'user' / f'constellation-{name}.service'
+              assert link.is_symlink() and link.resolve() == install / link.name
+              unit = link.read_text()
               args = shlex.split(next(line.removeprefix('ExecStart=') for line in unit.splitlines() if line.startswith('ExecStart=')))
               assert args[args.index('--host') + 1] == '192.0.2.20'
               assert args[args.index('--port') + 1] == port
-              assert Path(args[args.index('--tls-cert') + 1]).is_file()
-              env = config / 'constellation' / name / 'service.env'
+              assert Path(args[args.index('--tls-cert') + 1]) == install / f'{name}.crt'
+              assert (install / f'{name}.crt').is_file()
+              env = install / f'{name}.env'
               assert stat.S_IMODE(env.stat().st_mode) == 0o600
               values = {key: json.loads(value) for key, value in (line.split('=', 1) for line in env.read_text().splitlines())}
               tokens.append(values['POLARIS_TOKEN'])
           assert tokens[0] and tokens[0] == tokens[1]
           PY
+
+          system_unit=/etc/systemd/system/constellation-star.service
+          test ! -e "$system_unit" && test ! -L "$system_unit"
+          trap 'sudo -n rm -f -- "$system_unit"; rm -rf -- "$scratch"' EXIT
+          legacy_config="$scratch/legacy-config"
+          legacy_star="$legacy_config/constellation/star"
+          legacy_units="$legacy_config/systemd/user"
+          mkdir -p "$legacy_star" "$legacy_units"
+          cp "$TEST_INSTALL_DIR/star.env" "$legacy_star/service.env"
+          cp "$TEST_INSTALL_DIR/star.crt" "$legacy_star/tls.crt"
+          cp "$TEST_INSTALL_DIR/star.key" "$legacy_star/tls.key"
+          cat > "$legacy_units/constellation-star.service" <<EOF
+          [Service]
+          EnvironmentFile=$legacy_star/service.env
+          ExecStart=/usr/bin/python3 $scratch/old/star.py --host 192.0.2.20 --port 8457 --tls-cert $legacy_star/tls.crt --tls-key $legacy_star/tls.key
+          [Install]
+          WantedBy=default.target
+          EOF
+          root_install="$scratch/root install"
+          sudo -n env "PATH=$PATH" "XDG_CONFIG_HOME=$legacy_config" "SYSTEMCTL_LOG=$SYSTEMCTL_LOG" \
+            sh -c "$installer" constellation-install star --from . --dir "$root_install" --service </dev/null
+          test -L "$system_unit"
+          test "$(readlink "$system_unit")" = "$root_install/constellation-star.service"
+          cmp "$legacy_star/service.env" "$root_install/star.env"
+          cmp "$legacy_star/tls.crt" "$root_install/star.crt"
+          grep -Fx -- 'WantedBy=multi-user.target' "$system_unit"
+          grep -F -- '"--port" "8457"' "$system_unit"
+          grep -Fx -- '--system enable --now constellation-star.service' "$SYSTEMCTL_LOG"
