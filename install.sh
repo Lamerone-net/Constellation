@@ -302,20 +302,58 @@ def read_ca_certificate() -> str | None:
     raise ValueError("cert.crt is incomplete")
 
 
+def polaris_request(
+    host: str, port: int, trust: ssl.SSLContext, method: str, path: str,
+    *, body: bytes | None = None, headers: dict[str, str] | None = None,
+) -> tuple[int, bytes]:
+    endpoint = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    connection = http.client.HTTPSConnection(host, port, timeout=8, context=trust)
+    try:
+        try:
+            connection.connect()
+        except TimeoutError as error:
+            raise ValueError(f"Timed out connecting to Polaris at {endpoint}. Check the address, routing, and TCP access.") from error
+        except ssl.SSLCertVerificationError as error:
+            raise ValueError(f"Polaris TLS verification failed at {endpoint}: {error.verify_message}") from error
+        except OSError as error:
+            raise ValueError(f"Could not connect to Polaris at {endpoint}: {error}") from error
+
+        if connection.sock is not None and method == "POST":
+            connection.sock.settimeout(30)
+        try:
+            connection.request(method, path, body=body, headers=headers or {})
+            with connection.getresponse() as response:
+                result = response.read(16_385)
+                if len(result) > 16_384:
+                    raise ValueError("Polaris response is too large")
+                return response.status, result
+        except TimeoutError as error:
+            operation = "enrollment" if method == "POST" else "health check"
+            raise ValueError(f"Connected to Polaris at {endpoint}, but timed out waiting for the {operation} response.") from error
+    finally:
+        connection.close()
+
+
 def enroll_star(directory: Path, ca: str) -> str:
     url = urlsplit(ask("Polaris HTTPS URL (for example https://192.0.2.10:8440)"))
     if (url.scheme != "https" or not url.hostname or url.username is not None
             or url.path not in {"", "/"} or url.query or url.fragment):
         raise ValueError("enter a Polaris HTTPS URL with no credentials, path, query, or fragment")
-    code = validate_token("Enrollment code", ask("One-time code from Polaris", hidden=True, fallback="required"))
+    port = url.port or 8440
+    trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    trust.load_verify_locations(cadata=ca)
+    print("Checking the HTTPS connection to Polaris...", file=sys.stderr, flush=True)
+    status, _ = polaris_request(url.hostname, port, trust, "GET", "/v1/health")
+    if status != 200:
+        raise ValueError(f"Polaris health check returned HTTP {status}. Check the HTTPS URL.")
+    code = validate_token("Enrollment code", ask("One-time code from Polaris (input hidden)", hidden=True, fallback="required"))
     if not code:
         raise ValueError("create a code on Polaris with polaris.py stars enroll STAR_ID")
     openssl = shutil.which("openssl")
     if not openssl:
         raise ValueError("OpenSSL is required to enroll Star")
 
-    trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    trust.load_verify_locations(cadata=ca)
+    print("Requesting the Star certificate from Polaris...", file=sys.stderr, flush=True)
     key = directory / "star.key"
     with TemporaryDirectory(dir=directory) as temporary:
         stage = Path(temporary)
@@ -325,20 +363,16 @@ def enroll_star(directory: Path, ca: str) -> str:
             [openssl, "req", "-new", "-subj", "/CN=Constellation Star", *key_args],
             check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         ).stdout
-        connection = http.client.HTTPSConnection(url.hostname, url.port or 8440, timeout=30, context=trust)
-        try:
-            connection.request("POST", "/v1/stars/enroll", body=request, headers={
-                "Authorization": f"Bearer {code}", "Content-Type": "application/pkcs10",
-            })
-            with connection.getresponse() as response:
-                if response.status != 200:
-                    raise ValueError(f"Polaris enrollment returned HTTP {response.status}. Check the URL and one-time code.")
-                body = response.read(16_385)
-                if len(body) > 16_384:
-                    raise ValueError("Polaris enrollment response is too large")
-                result = json.loads(body)
-        finally:
-            connection.close()
+        status, body = polaris_request(url.hostname, port, trust, "POST", "/v1/stars/enroll", body=request, headers={
+            "Authorization": f"Bearer {code}", "Content-Type": "application/pkcs10",
+        })
+        if status == 401:
+            raise ValueError("Polaris rejected the one-time code. Issue a new code with polaris.py stars enroll STAR_ID.")
+        if status == 404:
+            raise ValueError("Polaris enrollment is unavailable. Check the URL and enable enrollment on Polaris.")
+        if status != 200:
+            raise ValueError(f"Polaris enrollment returned HTTP {status}.")
+        result = json.loads(body)
         if not isinstance(result, dict) or not isinstance(result.get("certificate"), str) or not isinstance(result.get("polaris_token"), str):
             raise ValueError("invalid certificate or token in the enrollment response")
         token = validate_token("POLARIS_TOKEN", result["polaris_token"])

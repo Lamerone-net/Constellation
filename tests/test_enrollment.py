@@ -71,6 +71,7 @@ class EnrollmentTest(unittest.TestCase):
                 subprocess.run(cli + ["stars", "set", "node-1", "192.0.2.20"], check=True)
                 self.assertEqual(401, self.request(port, context, csr, stale)[0])
                 if sys.platform.startswith("linux"):
+                    self.check_unreachable_polaris(path, ca)
                     subprocess.run(cli + ["stars", "set", "node-2", "127.0.0.2"], check=True)
                     for mode in ("fresh", "legacy", "keep"):
                         code = subprocess.check_output(cli + ["stars", "enroll", "node-2"], text=True).strip()
@@ -104,6 +105,20 @@ class EnrollmentTest(unittest.TestCase):
                 return response.status, json.load(response)
         finally:
             connection.close()
+
+    def check_unreachable_polaris(self, path: Path, ca: Path) -> None:
+        # A bound socket without a listener gives a predictable connection refusal.
+        with socket.socket() as blocked:
+            blocked.bind(("127.0.0.1", 0))
+            port = blocked.getsockname()[1]
+            answers = f"127.0.0.2\n8450\n\n\n{ca.read_text()}https://127.0.0.1:{port}\n"
+            result = subprocess.run([
+                "sh", str(PROJECT / "install.sh"), "star", "--from", str(PROJECT),
+                "--dir", str(path / "unreachable"), "--service", "--service-scope", "user",
+            ], input=answers, text=True, capture_output=True, timeout=15)
+        self.assertEqual(1, result.returncode)
+        self.assertIn(f"Could not connect to Polaris at 127.0.0.1:{port}", result.stderr)
+        self.assertNotIn("One-time code", result.stderr)
 
     def install_star(self, path: Path, ca: Path, port: int, code: str, mode: str) -> None:
         fake_bin = path / f"{mode}-bin"
@@ -142,6 +157,9 @@ class EnrollmentTest(unittest.TestCase):
         ]
         output = subprocess.run(command, input=answers, text=True, env=env, check=True, capture_output=True)
         self.assertIn("Paste Polaris's cert.crt", output.stderr)
+        self.assertLess(output.stderr.index("Checking the HTTPS connection"), output.stderr.index("One-time code"))
+        self.assertIn("Requesting the Star certificate", output.stderr)
+        self.assertNotIn(code, output.stderr + output.stdout)
         self.assertEqual(ca.read_bytes(), (install / "cert.crt").read_bytes())
         self.assertIn('POLARIS_TOKEN="test-shared"', (install / "star.env").read_text())
         if mode != "fresh":
