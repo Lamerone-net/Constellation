@@ -24,11 +24,11 @@ curl -H "Authorization: Bearer $POLARIS_ADMIN_TOKEN" http://127.0.0.1:8440/v1/st
 curl -H "Authorization: Bearer $POLARIS_ADMIN_TOKEN" 'http://127.0.0.1:8440/v1/stars?probe=true'
 ```
 
-`GET /v1/health` checks liveness without authentication. With `?probe=true`, Polaris calls `GET /v1/status` on the configured nodes in parallel. Each record gets a `probe` object with a `status` of `ready`, `unavailable`, or `unreachable`. For a ready node it also includes `service` and `models`. On-demand checks use the local registry. The dynamic registration and task assignment flows below describe the planned architecture.
+`GET /v1/health` checks liveness without authentication. With `?probe=true`, Polaris calls `GET /v1/status` on the configured nodes in parallel. Each record gets a `probe` object with a `status` of `ready`, `unavailable`, or `unreachable`. Ready workers report their service, models, request types and slot counts.
 
 ## Star gateway
 
-[`src/star/star.py`](../src/star/star.py) ships as a single file and uses Python 3.11+ with the standard library. Each node runs one backend, either `ds4-server` or Unsloth Studio, to stay within its RAM budget. Star forwards `/v1/...` requests to the ready backend and returns the original HTTP status and body, including native SSE streams.
+[`src/star/star.py`](../src/star/star.py) ships as a single file and uses Python 3.11+ with the standard library. Each node runs one engine at a time to stay within its RAM budget. Star forwards native chat routes to DS4, Unsloth Studio or Ollama, including SSE streams. ComfyUI uses queued workflows.
 
 Star forwards `GET /v1/models`, `GET /v1/models/{model_id}`, and POST requests to `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, and `/v1/messages`. Availability depends on the backend version and model. For example, Unsloth documents `/v1/completions` for GGUF or MLX models. [DwarfStar4 API](https://github.com/antirez/ds4/blob/main/docs/SERVER.md) · [Unsloth API](https://unsloth.ai/docs/basics/api)
 
@@ -42,60 +42,49 @@ curl -H "Authorization: Bearer $POLARIS_TOKEN" http://127.0.0.1:8450/v1/models
 
 Star calls `GET /v1/models` at startup and after each `--probe-interval` delay, which defaults to 2 seconds. It identifies the backend from `owned_by`. DS4 lists IDs and aliases for its served model. For Studio, Star counts generation models with `loaded: true`. Use `--probe-timeout` if the catalog needs longer to respond. [DwarfStar4 implementation](https://github.com/antirez/ds4/blob/main/ds4_server.c) · [Unsloth implementation](https://github.com/unslothai/unsloth/blob/main/studio/backend/routes/inference.py)
 
-`GET /v1/status` requires the token. It returns `200` with `status`, `service`, and `models` when exactly one backend is ready. When no backend is ready or both are ready, it returns `503` with `reason` and `ready_services`. In those states, requests to the proxy routes also receive `503`. An in-flight request stays on the backend connection selected when it was forwarded.
+`GET /v1/status` requires the token. It returns `200` with `status`, `service`, and `models` when exactly one backend is ready. During activation, or with zero or multiple ready engines, it returns `503` with `reason` and `ready_services`. The response still carries inventory, active job IDs, activation status and resource readings.
 
-`GET /v1/health` checks the Star process without authentication. To listen on the LAN, set `--host` and provide a certificate and key with `--tls-cert` and `--tls-key`. The asynchronous job, persistence, and heartbeat flows below describe the planned architecture.
+`GET /v1/health` checks the Star process without authentication. LAN listeners require a certificate and key. Star reports `types`, `slots_total` and `slots_busy` alongside the existing status fields. Direct generation and jobs share the same slot limit. Model queries and job status checks remain available when slots are full.
 
-## Planned topology
+## Inventory and engine changes
+
+The monitor probes all four engines concurrently. `services[].models[]` distinguishes models visible in a live catalog, local managed profiles and models ready for dispatch. Each entry has its own request types. DS4 reports image input through its architecture metadata. Unsloth requires a loaded generation model. Ollama combines installed tags, resident models and capabilities. ComfyUI checks the local API-format workflow, the selected model category and the native queue. A ComfyUI model has `loaded: null` when listed because weights load as the graph executes.
+
+On Linux, Star samples CPU and RAM from procfs and temperatures from thermal and hwmon sensors. Optional GPU readings come from AMD sysfs or the installed NVIDIA utility. Missing readings stay null or absent. [AMD utilization](https://www.kernel.org/doc/html/latest/gpu/amdgpu/thermal.html) · [AMD memory](https://docs.kernel.org/gpu/amdgpu/driver-misc.html) · [NVIDIA SMI](https://docs.nvidia.com/deploy/nvidia-smi/index.html)
+
+Polaris prefers already compatible workers and ranks them by free slot fraction, then by lower mean CPU, RAM, GPU utilization and temperature readings. The registry order resolves ties. This score is a scheduling heuristic. It does not impose a thermal shutdown threshold. When capacity is insufficient, Polaris can prepare an idle worker using a configured profile. A matching activation in progress suppresses redundant switches. Other task types can still use the remaining nodes.
+
+The same lock protects engine transitions, queued job admission and direct generation slots. Star rejects switches while jobs are active. It accepts only service and model IDs, resolves the systemd unit locally, verifies that the old units are inactive and ports are closed, and checks the new model through its native API. Automatic changes and manual admin commands use the same path. A switch leaves the task queued until the next successful readiness probe. [Configuration and examples](../README.md#configure-engine-switching)
+
+## Queue and worker
 
 ```mermaid
 flowchart LR
-    C[Client] -->|HTTPS 8440 · prompts and results| P[Polaris]
-    P -->|HTTPS 8450 · submit, read, and cancel jobs| S[One Star per machine]
-    S -->|HTTPS 8441 · registration, heartbeats, and events| P
-    P --- PD[(Polaris SQLite)]
-    S --- SD[(Local Star SQLite)]
-    S --> A[BackendAdapter]
-    A --> B[Local backend]
+    C[Client] -->|HTTPS · client key| P[Polaris]
+    P -->|HTTPS · dispatch, poll, cancel| S[Star]
+    P --- PD[(polaris.db)]
+    S --- SD[(star.db)]
+    S -->|Chat or workflow| B[Active backend]
 ```
 
-## Components and data ownership
+Polaris reads `stars.json` and probes the registered addresses. The current scheduler uses outbound polling. The registration, heartbeat and event listener on port 8441 is planned. Each program owns a SQLite database in WAL mode. Run one instance per database. Polaris stores client key digests, tasks and assignments next to the registry. Star stores jobs beside the program by default, configurable with `--db`.
 
-| Component | Responsibilities |
-| --- | --- |
-| `src/polaris/` | Exposes the Client API on port `8440` and the Star API on `8441`. Manages the Star registry, scheduling, attempts, and result retrieval. The Polaris SQLite database stores tasks, the registry, and retrieved results. |
-| `src/star/` | Exposes the API on port `8450`, registers with Polaris, and sends heartbeats and events. The worker enforces the slot limit, runs jobs, and saves their states and results in a local SQLite database. |
-| `star.py` integrations | Forward native DwarfStar4 and Unsloth Studio requests. For the planned worker, the specification defines an interface for health, models, generation, and best-effort cancellation, with `mock` for testing. |
+1. The client posts a prompt or chat messages to `/v1/prompts`. Polaris validates the request and commits it before returning HTTP 202. The task UUID appears as both `uuid` and `task_id`.
+2. Polaris scans queued tasks by descending priority and then arrival time. It checks the requested type, service, model, optional target and available capacity before ranking workers. A blocked task leaves other tasks eligible. The default limits are 10,000 waiting tasks and 60 submissions per client per minute.
+3. Before sending `POST /v1/jobs`, Polaris records a pending assignment. The Star returns its own `job_id` and keeps the original task UUID. A unique constraint on that UUID makes repeated submissions to the same worker idempotent while its record exists. Polaris counts each accepted assignment once, including across restarts.
+4. The worker stores `accepted`, then `running`, then a terminal state. Chat jobs use non-streaming `/v1/chat/completions` and ComfyUI jobs use `/prompt` followed by `/history/{prompt_id}`. The worker records inference time and reported usage. The optional mock runs locally with a configurable delay.
+5. Polaris polls `GET /v1/jobs/{job_id}` every five seconds by default. It checks both IDs and commits the result and `completed` state in one transaction. `GET /v1/prompts/{uuid}?wait=30&include_raw=false` waits up to 30 seconds for a terminal state and omits the native response. The maximum wait is 60 seconds. Client polling never triggers a new inference.
 
-The ports are configurable. Both programs use the standard library for HTTP servers and clients. The planned databases use SQLite in WAL mode behind a repository layer. See [section 11 of the specification](../CONSTELLATION.md#11-technology-stack-and-repository-structure) for the component layout.
+## Users and access control
 
-## Task flow
+Polaris stores a user's role, access window, total request limit and cumulative usage next to the key digest. The local CLI and authenticated admin endpoints share the same validation and database operations. The roles are `user` and `admin`. Named administrators may submit their own prompts and inspect all tasks. The bootstrap admin token grants administration and cross-user reads. Each client can cancel its own work.
 
-1. The client sends `POST /v1/prompts` with a text prompt or chat messages. Polaris saves the task as `queued` and returns `202` with the `task_id`.
-2. The scheduler evaluates tasks by descending priority, then in FIFO order. It selects an `online` Star with a healthy service, a compatible model or service default, and a free slot, subject to any `target_star` constraint. Tasks without candidates stay queued while the scheduler evaluates the next tasks.
-3. Polaris sends `POST /v1/jobs`. The Star saves the job as `accepted` and returns the `job_id`. Polaris records the mapping, moves the task to `dispatched`, and reserves the slot locally until the next heartbeat. A repeated request with the same `task_id` on that Star returns the existing job as long as it is retained.
-4. The worker moves the job to `running`, calls the adapter, and saves the outcome. Events report progress to Polaris. Polaris reads `GET /v1/jobs/{job_id}` to fetch the result, with fallback polling every 5 seconds by default.
-5. Polaris saves the result and moves the task to `completed`. The client reads status and output from `GET /v1/prompts/{task_id}`, with optional long polling for up to 60 seconds. The saved result remains available in Polaris throughout the retention period even if the Star goes offline.
+Polaris verifies the access window on authentication and again inside the task admission transaction. Quota consumption commits with the queued task. Administrators read retained task statistics through a separate SQLite connection so reporting does not hold the scheduler lock. See [user administration](../README.md#manage-users-and-statistics).
 
-Polaris assigns `task_id` and Star assigns `job_id` as separate UUIDs. A task may have several jobs over multiple attempts. Terminal task states are `completed`, `failed`, `cancelled`, and `expired`. Terminal job states are `completed`, `failed`, and `cancelled`. Sections 4–6 of the [specification](../CONSTELLATION.md) give the full payload and route contracts.
+## Recovery and privacy
 
-## Scheduling and recovery
-
-- A new task, a heartbeat showing free slots, a completed job, or the 1-second timer wakes the scheduler. The default `affinity_least_loaded` strategy prefers an already-loaded model, then a higher fraction of free slots, then the Star that received its last task longest ago. `first_free` and `round_robin` are also configurable.
-- Stars send heartbeats every 10 seconds by default. After three missed intervals, Polaris marks a Star `offline`. It requeues active tasks with attempts remaining and marks the others `failed`. A `draining` Star finishes existing jobs and stops receiving assignments.
-- A network error during dispatch can prompt an immediate attempt on another Star. A `409` response for lack of capacity keeps the task queued. Neither counts as an attempt. Recoverable job errors allow requeueing up to the configured limit (`max_attempts`, default 3). How attempts are counted when a Star goes `offline` remains an [open question](decisions.md#open-questions).
-- An execution timeout (`timeout_s`, default 600) marks the task `failed` and sends a cancellation request to the Star. After `queue_timeout_s` (default 3600), a task that has never been assigned becomes `expired`. How the queue timeout applies after a retry remains open. If Polaris cannot reach a Star directly, it can send a cancellation in a heartbeat response.
-- On restart, Polaris reloads nonterminal tasks and reconciles their states with the Stars. A restarted Star marks unfinished jobs `failed` with reason `star_restarted` and notifies Polaris so it can requeue them.
-- Delivery is *at least once*. A network partition can cause the same task to run more than once. When a Star comes back online with jobs that Polaris already reassigned, Polaris requests their cancellation. It keeps the first valid result it retrieves and discards later results.
-
-## Transport, access, and retention
-
-| Channel | Authentication |
-| --- | --- |
-| Client → Polaris (`8440`) | Per-client bearer API key stored as a hash. The `client` role can see its own tasks. The `admin` role can see all tasks and manage Stars. |
-| Star → Polaris (`8441`) | A distinct bearer token for each Star, bound to its identity. |
-| Polaris → Star (`8450`) | The Polaris bearer token, configured on every Star. |
-
-All three channels use HTTPS with certificates verified against an internal CA. The `/v1/health` liveness endpoints respond without authentication. By default, Polaris limits task creation to 60 requests per minute per API key. The default payload limit is 1 MB.
-
-The planned TOML configuration is passed with `--config` and supports environment overrides (`POLARIS_…`, `STAR_…`). Secrets come from environment variables or files outside the repository. Structured logs correlate `task_id`, `job_id`, and `star_id` and omit prompt and result content by default. The default retention period is 30 days for Polaris tasks and 7 days for Star jobs.
+- After a Polaris restart, pending assignments replay the same UUID and confirmed jobs resume polling. After a Star restart, unfinished jobs become `failed` with code `star_restarted`.
+- A full Star returns 409. Polaris can try another candidate without consuming an attempt. A lost acknowledgement triggers a retry on the same Star. After 30 seconds without a valid job response, Polaris can reassign work to another Star. The defaults are three accepted attempts, a 600-second execution timeout and an hour of maximum queue age. See [ADR-001](decisions.md#adr-001--persistent-queue-and-first-free-routing).
+- Delivery is *at least once*. A partition can cause duplicate execution. Polaris accepts a result only for the current assignment of a nonterminal task. It retries cancellation of superseded jobs with known IDs. Cancellation stops a mock immediately. A native backend can continue generating until its connection completes or times out. Star holds the slot until the worker exits and discards late results.
+- The client uses its own bearer key. Polaris uses the shared internal token for Star calls. Star uses the configured backend credentials. A reverse proxy can terminate public TLS while the internal connections use the Constellation CA. Keep administrator access to the registry and all tasks restricted.
+- Prompts and results are stored in the databases. Routine logs contain identifiers and status metadata. Cleanup removes terminal tasks after 30 days and terminal jobs after 7 days. Client names and key digests persist until revocation.

@@ -188,7 +188,9 @@ def read_credentials(path: Path) -> dict[str, str]:
     if path.is_file():
         for line in path.read_text(encoding="utf-8").splitlines():
             key, separator, value = line.strip().partition("=")
-            if not separator or key.rstrip() not in {"POLARIS_TOKEN", "POLARIS_ADMIN_TOKEN", "UNSLOTH_API_KEY", "DS4_API_KEY"}:
+            if not separator or key.rstrip() not in {
+                "POLARIS_TOKEN", "POLARIS_ADMIN_TOKEN", "UNSLOTH_API_KEY", "DS4_API_KEY", "OLLAMA_API_KEY", "COMFY_API_KEY"
+            }:
                 continue
             value = value.strip()
             if value.startswith('"'):
@@ -619,6 +621,7 @@ def configure_service(component: str, program: Path, scope: str) -> tuple[Path, 
         unsloth = ask("Unsloth Studio URL", "http://127.0.0.1:8888")
         args = ["--ds4-url", ds4, "--unsloth-url", unsloth]
         keys = ("POLARIS_TOKEN", "UNSLOTH_API_KEY", "DS4_API_KEY")
+        keys += tuple(key for key in ("OLLAMA_API_KEY", "COMFY_API_KEY") if key in saved or os.environ.get(key))
         ca = read_ca_certificate()
         if ca:
             enrolled_token = enroll_star(directory, ca)

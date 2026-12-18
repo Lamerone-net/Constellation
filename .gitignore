@@ -32,6 +32,8 @@ cert.crt
 
 # Registry and runtime data
 stars.json
+engines.json
+*.workflow.json
 stars*.json.lock
 .stars*.json.*
 enrollments.json

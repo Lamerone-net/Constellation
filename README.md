@@ -1,12 +1,42 @@
 # Constellation
 
-Constellation connects machines that run models locally. **Polaris** keeps the node registry and checks node availability. **Star** runs on each node, detects the ready backend, and forwards requests to DwarfStar4 (`ds4-server`) or Unsloth Studio. Each node runs one backend at a time to stay within its RAM budget.
+[![Checks](https://github.com/Lamerone-net/Constellation/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/Lamerone-net/Constellation/actions/workflows/checks.yml)
 
-Polaris and Star require **Python 3.11 or later** and use only the standard library. Direct inference through Star and the Polaris registry are available now. The task queue and scheduler are planned.
+Constellation gives clients one REST API for running inference across local machines. Submit a prompt, get a UUID, and use it to check progress or retrieve the result.
+
+**Polaris** keeps the queue in SQLite and assigns work based on model readiness, free slots and machine load. Each **Star** runs on a compute node, reports its capabilities and executes jobs. Both programs ship as single Python files and use only the **Python 3.11+ standard library**.
+
+[Install on Linux](#install-on-linux) · [Send a prompt](#send-a-prompt-through-polaris) · [Configure engine switching](#configure-engine-switching) · [Manage users and statistics](#manage-users-and-statistics)
+
+## How it works
+
+Imagine three machines running DwarfStar4. Ten text prompts arrive, followed by two vision requests and one video job. As workers become free, Polaris can leave one on text generation, switch a second to Unsloth for vision and prepare a third for a ComfyUI video workflow.
+
+```mermaid
+flowchart LR
+    C["Client"] -->|"Submit a prompt"| P["Polaris · SQLite queue"]
+    P -->|"Text"| A["Star A · DwarfStar4"]
+    P -->|"Vision"| B["Star B · Unsloth Studio"]
+    P -->|"Video"| D["Star C · ComfyUI"]
+    P -->|"Status and result by UUID"| C
+```
+
+Star checks that the current job has finished before changing engines. Polaris waits for the new model or workflow to be ready before dispatching. Each node needs enough memory for one active engine at a time. The [mixed queue integration test](tests/test_queue.py) exercises this scenario with simulated engines.
+
+| Engine | What Star can run | How Star checks readiness |
+| --- | --- | --- |
+| DwarfStar4 | Text and supported vision requests | Served model IDs and input modalities |
+| Unsloth Studio | Text and vision chat | Loaded generation models and configured capabilities |
+| Ollama | Text and vision chat | Installed tags, models in memory and reported capabilities |
+| ComfyUI | Image and video workflows | Local workflow, model catalog and queue availability |
+
+Automatic switching uses optional local systemd profiles. ComfyUI loads weights as the workflow runs. Generated files stay on the Star and Polaris returns their output metadata.
 
 ## Install on Linux
 
-Install Polaris first. Each command downloads and runs the installer while leaving the terminal available for setup prompts.
+Install Polaris first. You need Python 3.11+, `wget`, OpenSSL for managed certificates and systemd for service setup. On each Star, install the inference engine and its models separately.
+
+**Upgrading an existing installation?** Update the Stars first, then Polaris. Run the same commands and keep the existing service settings.
 
 ```bash
 # Central server
@@ -69,20 +99,85 @@ sh install.sh polaris --from . --no-service
 sh install.sh star --from . --no-service
 ```
 
+## Send a prompt through Polaris
+
+Check the admin probe for `slots_total` and `types` on ready nodes. Older gateways can answer health checks but cannot accept jobs.
+
+On the Polaris server, issue one key per client. The create command prints a JSON object with `client_id` and `api_key` once. Give the client only its API key. Polaris stores its SHA-256 digest in `polaris.db` beside `stars.json`. Key changes take effect on subsequent requests without a restart.
+
+```bash
+cd ~/constellation
+./polaris.py users create --name workstation
+./polaris.py users list
+```
+
+From the client, use a publicly trusted HTTPS endpoint such as a reverse proxy in front of Polaris. The following Bash example uses Python to extract the UUID.
+
+```bash
+BASE=https://polaris.example.org
+read -rs -p 'Client API key: ' API_KEY
+echo
+TASK=$(curl -fsS "$BASE/v1/prompts" \
+  -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' \
+  -d '{"type":"llm","prompt":"What is 7 times 8? Reply with the number."}' \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["uuid"])')
+echo "$TASK"
+curl -fsS -H "Authorization: Bearer $API_KEY" "$BASE/v1/prompts/$TASK?wait=30&include_raw=false"
+```
+
+Submission returns HTTP 202 after the database commit. Repeat the GET while the status is `queued`, `dispatched` or `running`. Read `output.text`, `output.served_by`, `output.timing.inference_ms` and, when reported, `output.usage.prompt_tokens` and `output.usage.completion_tokens`. A client can list its own requests with `GET /v1/prompts` and cancel one with `DELETE /v1/prompts/{uuid}`. The admin token can read all tasks and inspect the registry. Submission and cancellation require a client key.
+
+Send either a text `prompt` or a `messages` array. Use optional `service`, `model` and `target_star` constraints to narrow routing. For example, add `"service":"ds4","model":"deepseek-v4-flash"` to select a compatible DS4 worker. Put backend options such as `max_tokens` inside `params`.
+
+Star advertises `llm` by default. For vision, send the backend's native multimodal chat messages and use a vision profile or a model that advertises vision. The `--vision` flag provides a fallback for older catalogs. ComfyUI handles `image` and `video` through local workflows. For a local simulation, start Star with `--mock-delay-ms 500` and request `"service":"mock"`. The mock accepts all five types including `sound` and echoes text for testing.
+
+Each Star has one slot by default. Set `--slots` to match backend capacity. Polaris polls active jobs every five seconds (`serve --poll-interval`), accepts 60 submissions per minute per key (`--rate-limit`) and expires queued requests after one hour (`--queue-timeout`). SQLite stores the prompts and results locally. Polaris keeps terminal tasks for 30 days and Stars keep terminal jobs for 7 days. A network partition can cause a second execution on another node. Polaris commits at most one result per task.
+
+## Manage users and statistics
+
+Run these commands in the Polaris installation directory as the service operator. Each user has a stable `client_id` and an individual bearer key. Save the `api_key` printed at creation. Use the UUID from `users list` for changes. Names are display labels.
+
+```bash
+./polaris.py users create --name operator --role admin
+./polaris.py users create --name lab --role user --requests 500 \
+  --valid-from 2027-01-01T00:00:00Z --valid-until 2027-02-01T00:00:00Z
+./polaris.py users list
+./polaris.py users show CLIENT_ID
+./polaris.py users update CLIENT_ID --name lab-west --requests 1000
+./polaris.py users update CLIENT_ID --valid-until none --requests unlimited
+./polaris.py users delete CLIENT_ID
+```
+
+New users default to role `user` with unrestricted dates and an unlimited total quota. Time boundaries require ISO 8601 with a timezone. The start is inclusive and the end exclusive. Use `none` to remove either boundary. Outside this window the key receives HTTP 403. Already accepted jobs can finish.
+
+Each accepted prompt consumes one request, including prompts later cancelled, failed, expired or purged. Polls, rejected submissions and worker retries are free. `--requests` sets the lifetime ceiling. For example, increasing it from 500 to 600 grants 100 additional submissions. A ceiling of zero pauses new submissions while preserving read access. Exhaustion returns HTTP 429 with `request_limit_exceeded`. The per-minute limit applies separately. Deletion invalidates the key and keeps retained task history under its UUID. Earlier `keys` commands still work. Existing keys migrate to role `user` with usage initialized from retained requests.
+
+Admins can manage users, configure Star addresses and inspect aggregate statistics. Treat admin keys as infrastructure credentials. The local CLI and the configured `POLARIS_ADMIN_TOKEN` provide administrator access even before the first named admin exists.
+
+```bash
+./polaris.py stats
+./polaris.py stats --since 2027-01-01T00:00:00Z --until 2027-02-01T00:00:00Z
+curl -fsS -H "Authorization: Bearer $ADMIN_KEY" "$BASE/v1/stats"
+```
+
+Reports cover retained prompts by submission time, grouped by user, Star and request type. Each group includes status counts, reported input and output tokens, the number of usage reports and average inference time in milliseconds. Unassigned requests appear under a null Star ID. Quota counters outlive task retention. See the [admin HTTP routes](CONSTELLATION.md#administration) for remote management.
+
 ## Configuration
 
 | Variable | Where to set it | Purpose |
 | --- | --- | --- |
 | `POLARIS_TOKEN` | Polaris and every Star it manages | Generated by Polaris and shared with its Stars. |
-| `POLARIS_ADMIN_TOKEN` | Polaris | Token for accessing `GET /v1/stars`. |
+| `POLARIS_ADMIN_TOKEN` | Polaris | Bootstrap access to users, Stars, statistics and all prompt reads. |
+| `API_KEY` | Client | Individual bearer key issued by `polaris.py users create`. |
 | `UNSLOTH_API_KEY` | Star with Unsloth Studio | API key issued by Studio. |
 | `DS4_API_KEY` | Star with DS4, if required | API key sent to DwarfStar4. |
+| `OLLAMA_API_KEY`, `COMFY_API_KEY` | Star, if required | Optional bearer keys for local engine endpoints. |
 
 Pass credentials through the environment. Across hosts, use HTTPS with certificates issued by your CA. Include the IP configured in Polaris in each Star certificate's subject alternative name (SAN). See [Run on two servers over a LAN](#run-on-two-servers-over-a-lan) for commands.
 
 ### Start Star
 
-Start `ds4-server` or Unsloth Studio and load a model. The default endpoints are `http://127.0.0.1:8000` and `http://127.0.0.1:8888`. Override them with `--ds4-url` and `--unsloth-url`.
+Start one engine with a model loaded, or configure the managed profiles below. Star checks loopback ports 8000 (DS4), 8888 (Unsloth), 11434 (Ollama) and 8188 (ComfyUI). Override them with `--ds4-url`, `--unsloth-url`, `--ollama-url` and `--comfy-url`.
 
 ```bash
 ~/constellation/star.py
@@ -95,6 +190,39 @@ Star listens on port `8450`. `GET /v1/status` reports the service and ready mode
 ```bash
 curl -H "Authorization: Bearer $POLARIS_TOKEN" http://127.0.0.1:8450/v1/status
 ```
+
+### Configure engine switching
+
+Discovery works with the existing Star service. To let Polaris change engines, create `engines.json` beside `star.py` on each participating node, or use `--engines PATH`. Include only local profiles the node can run, including the engine it starts with. Replace sample units and model IDs with values from that machine.
+
+```json
+{
+  "profiles": [
+    {"service":"ds4","model":"deepseek-v4-flash","unit":"ds4-flash.service","types":["llm"]},
+    {"service":"unsloth","model":"local-vision","unit":"unsloth-vision.service","types":["vision"]},
+    {"service":"ollama","model":"llama3.2:3b","unit":"ollama.service","types":["llm"]},
+    {"service":"comfy","model":"video.safetensors","unit":"comfyui.service","types":["video"],
+     "folder":"diffusion_models","workflow":"video.workflow.json","prompt_node":"6"}
+  ]
+}
+```
+
+The units must already exist and Star must have permission to start and stop them. Use `--engine-scope user` for user units. The default is system scope. Dedicate these units to Star and configure only one to start at boot. Star tracks the work it accepts and the native ComfyUI queue. Direct requests sent to other engines outside Star bypass its slot accounting.
+
+- **DS4 and Unsloth** — Configure a unit per model that starts the engine with its weights, such as `ds4-server -m /path/to/model.gguf` or `unsloth run --model MODEL --disable-tools`. Use the exact ID exposed by `/v1/models`. DS4 can expose multiple aliases for the same weights. [DS4 server](https://github.com/antirez/ds4/blob/main/docs/SERVER.md) · [Unsloth Studio](https://unsloth.ai/docs/basics/api)
+- **Ollama** — Use an installed model tag. Star preloads it through `/api/generate` and checks residency via `/api/ps`. [Ollama model loading](https://docs.ollama.com/faq#how-can-i-preload-a-model-into-ollama-to-get-faster-response-times)
+- **ComfyUI** — Export the working graph in API format and place it beside the profiles file. The graph must reference the configured model filename. Set `folder` to its ComfyUI model category and `prompt_node` to the positive prompt node containing `inputs.text`. Star checks the model catalog and submits the local graph with that text replaced. ComfyUI loads weights during execution. Submit a text `prompt` with `"service":"comfy"` and the configured type. The result contains `output.prompt_id` and `output.outputs` with native output metadata. Generated files stay on the worker. [ComfyUI routes](https://docs.comfy.org/development/comfyui-server/comms_routes)
+
+After editing the profiles, restart the Star service. Query the inventory through Polaris with an administrator key. To request a specific switch manually, send the service and model from a managed profile.
+
+```bash
+systemctl restart constellation-star.service
+curl -fsS -H "Authorization: Bearer $ADMIN_KEY" "$BASE/v1/stars?probe=true"
+curl -fsS -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d '{"service":"unsloth","model":"local-vision"}' "$BASE/v1/stars/spark-01/activate"
+```
+
+An accepted switch returns 202. Recheck `probe.activation` and `probe.services` for confirmation. A busy Star returns 409. Unknown profiles return 422. During a switch the Star pauses admission, stops managed units, checks the engine ports and starts the requested unit. A failed switch appears in `activation.error`. Check the unit and its logs before retrying. The default readiness timeout is 180 seconds (`--switch-timeout`) and a failed target has a 60-second cooldown.
 
 ### Register nodes in Polaris
 
@@ -130,6 +258,17 @@ On the Polaris server, replace `192.0.2.10` with the Star's IP address and provi
 ```
 
 These commands bind the Polaris API to loopback. To query it from another machine, start Polaris with `--host 0.0.0.0 --tls-cert ./polaris.crt --tls-key ./polaris.key` as well, then use its HTTPS URL.
+
+## Run the tests
+
+From a checkout, use a Python 3.11+ virtual environment. The queue tests start temporary loopback servers with simulated engines. The enrollment test uses OpenSSL.
+
+```bash
+python -m pip install pytest ruff mypy
+ruff check .
+mypy src
+python -m pytest -q
+```
 
 ## Documentation
 

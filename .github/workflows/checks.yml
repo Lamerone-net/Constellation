@@ -28,6 +28,13 @@ jobs:
       - name: Compile Python files
         run: python -m compileall -q src
 
+      - name: Check types, lint and run the distributed queue tests
+        run: |
+          python -m pip install pytest ruff mypy
+          ruff check .
+          mypy src
+          python -m pytest -q tests/test_queue.py
+
       - name: Check the Polaris registry and Star CLI
         shell: bash
         run: |

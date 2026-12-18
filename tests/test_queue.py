@@ -1,0 +1,619 @@
+"""Exercise the queued API over real loopback connections."""
+
+import http.client
+import json
+import sqlite3
+import ssl
+import subprocess
+import sys
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Event, Thread
+from uuid import UUID, uuid4
+
+import pytest
+
+from src.polaris import polaris
+from src.star import star
+
+HOST = "127.0.0.1"
+TLS = ssl.create_default_context()
+PROMPTS = "/v1/prompts"
+JOBS = "/v1/jobs"
+
+
+def request(server, method, path, key, payload=None, expected=200):
+    connection = http.client.HTTPConnection(*server.server_address, timeout=15)
+    try:
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        connection.request(method, path, json.dumps(payload) if payload is not None else None, headers)
+        with connection.getresponse() as response:
+            value = json.load(response)
+            if expected is not None:
+                assert response.status == expected, value
+            return value
+    finally:
+        connection.close()
+
+
+def until(check, timeout=8):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = check()
+        if value:
+            return value
+        time.sleep(0.02)
+    raise AssertionError("Condition was not satisfied before the deadline")
+
+
+class Fleet:
+    def __init__(self, path):
+        self.path = path
+        self.registry = path / "stars.json"
+        self.servers = []
+        self.probe = polaris.NodeProbe("internal", 1, TLS)
+        self.client = self.keys("create", "--name", "alpha")["api_key"]
+
+    def keys(self, *args):
+        return self.cli("keys", *args)
+
+    def cli(self, *args):
+        return json.loads(subprocess.check_output([
+            sys.executable, polaris.__file__, "--registry", str(self.registry), *args
+        ]))
+
+    def start(self, server):
+        self.servers.append(server)
+        Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        return server
+
+    def stop(self, server):
+        server.shutdown()
+        server.server_close()
+        self.servers.remove(server)
+
+    def node(self, name="first", delay=0.1, slots=1):
+        node = self.start(star.StarServer(
+            (HOST, 0), {}, "internal", 5, 1_000_000, TLS, None, 1, 1,
+            database=self.path / f"{name}.db", mock_delay=delay, slots=slots,
+        ))
+        polaris.update_registry(self.registry, name, polaris.Star(name, HOST, node.server_port, "http"))
+        if delay is not None:
+            node.engines.load = {}
+        return node
+
+    def central(self, **kwargs):
+        self.api = self.start(polaris.PolarisServer(
+            (HOST, 0), self.registry, "admin", self.probe, None, None, "internal",
+            poll_interval=0.05, offline_after=0.3, **kwargs,
+        ))
+        return self.api
+
+    def submit(self, text="hello", **kwargs):
+        data = request(self.api, "POST", PROMPTS, self.client, {"prompt": text, **kwargs}, 202)
+        assert data["uuid"] == data["task_id"] and UUID(data["uuid"]).version == 4
+        assert data["status"] == "queued"
+        return PROMPTS + "/" + data["uuid"]
+
+    def read(self, path, wait=0):
+        return request(self.api, "GET", f"{path}?wait={wait}", self.client)
+
+
+@pytest.fixture
+def fleet(tmp_path):
+    cluster = Fleet(tmp_path)
+    try:
+        yield cluster
+    finally:
+        for server in reversed(cluster.servers.copy()):
+            cluster.stop(server)
+
+
+def test_keys_and_ownership(fleet):
+    fleet.node()
+    api = fleet.central(rate_limit=1)
+    other = fleet.keys("create", "--name", "beta")
+    assert len(fleet.keys("list")["clients"]) == 2
+    for secret in ("admin", "internal", "invalid"):
+        request(api, "POST", PROMPTS, secret, {"prompt": "hello"}, 401)
+    request(api, "GET", "/v1/stars", fleet.client, expected=403)
+    request(api, "POST", PROMPTS, fleet.client, {"messages": [], "prompt": "hello"}, 400)
+    request(api, "POST", PROMPTS, fleet.client, {"prompt": "x", "target_star": "unknown"}, 422)
+    path = fleet.submit()
+    request(api, "POST", PROMPTS, fleet.client, {"prompt": "too soon"}, 429)
+    request(api, "GET", path, other["api_key"], expected=404)
+    request(api, "DELETE", path, other["api_key"], expected=404)
+    assert request(api, "GET", PROMPTS, other["api_key"])["items"] == []
+    assert request(api, "GET", path, "admin")["prompt"] == "hello"
+    subprocess.run([sys.executable, polaris.__file__, "--registry", str(fleet.registry),
+                    "keys", "revoke", other["client_id"]], check=True)
+    request(api, "GET", PROMPTS, other["api_key"], expected=401)
+    assert fleet.read(path, 5)["status"] == "completed"
+
+
+def test_upgrade_existing_client_and_retained_usage(fleet):
+    fleet.node()
+    api = fleet.central()
+    path = fleet.submit()
+    assert fleet.read(path, 5)["status"] == "completed"
+    fleet.stop(api)
+    # Recreate the previous three-column client table with the actual key hash.
+    db = sqlite3.connect(fleet.path / "polaris.db")
+    db.executescript("""
+        ALTER TABLE clients RENAME TO previous;
+        CREATE TABLE clients (client_id TEXT PRIMARY KEY, name TEXT NOT NULL, digest TEXT UNIQUE NOT NULL);
+        INSERT INTO clients SELECT client_id,name,digest FROM previous;
+        DROP TABLE previous;
+    """)
+    db.close()
+    fleet.central()
+    user = fleet.cli("users", "list")["users"][0]
+    assert user["requests_used"] == 1 and user["role"] == "user"
+    assert user["client_id"] == fleet.read(path)["client_id"]
+    assert fleet.cli("users", "show", user["client_id"]) == user
+
+
+def test_user_cli_and_access_window(fleet):
+    fleet.node()
+    api = fleet.central()
+    user = fleet.cli("users", "create", "--name", "timed", "--role", "admin",
+                     "--valid-from", "2099-01-01T10:00:00+02:00", "--requests", "3")
+    uid, key = user["client_id"], user["api_key"]
+    assert user["valid_from"] == "2099-01-01T08:00:00.000000+00:00"
+    assert request(api, "GET", "/v1/stats", key, expected=403)["error"] == "access_not_started"
+    updated = fleet.cli("users", "update", uid, "--name", "new", "--valid-from", "none",
+                        "--valid-until", "2000-01-01T00:00:00Z")
+    assert updated["role"] == "admin" and updated["requests_remaining"] == 3
+    assert request(api, "GET", PROMPTS, key, expected=403)["error"] == "access_expired"
+    fleet.cli("users", "update", uid, "--valid-until", "none", "--requests", "unlimited")
+    assert request(api, "GET", "/v1/stats", key)["totals"]["requests"] == 0
+    assert request(api, "GET", "/v1/stars", key)["stars"][0]["star_id"] == "first"
+    fleet.cli("users", "update", uid, "--role", "user")
+    request(api, "GET", "/v1/stats", key, expected=403)
+    fleet.cli("users", "delete", uid)
+    request(api, "GET", PROMPTS, key, expected=401)
+
+
+def test_user_administration_and_quota_race(fleet):
+    fleet.node()
+    api = fleet.central()
+    admin = fleet.cli("users", "create", "--name", "operator", "--role", "admin")["api_key"]
+    for path in ("/v1/users", "/v1/stats", "/v1/stars"):
+        request(api, "GET", path, "internal", expected=401)
+        request(api, "GET", path, fleet.client, expected=403)
+    request(api, "POST", "/v1/users", fleet.client, {"name": "new"}, 403)
+    created = request(api, "POST", "/v1/users", admin, {"name": "limited", "request_limit": 1}, 201)
+    path, key = "/v1/users/" + created["client_id"], created["api_key"]
+    request(api, "PATCH", path, key, {"role": "admin"}, 403)
+    request(api, "DELETE", path, key, expected=403)
+    for invalid in ({"role": "root"}, {"request_limit": -1}, {"request_limit": True},
+                    {"requests_used": 0}, {"valid_from": "2026-01-01T00:00:00"},
+                    {"valid_from": "2026-01-02T00:00:00Z", "valid_until": "2026-01-01T00:00:00Z"}):
+        request(api, "PATCH", path, admin, invalid, 400)
+    request(api, "POST", PROMPTS, key, {"prompt": ""}, 400)
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(lambda _: request(api, "POST", PROMPTS, key, {"prompt": "go"}, None), range(4)))
+    assert Counter(r.get("error", "accepted") for r in results) == {"accepted": 1, "request_limit_exceeded": 3}
+    uid = next(r["uuid"] for r in results if "uuid" in r)
+    task_path = PROMPTS + "/" + uid
+    assert request(api, "GET", task_path + "?wait=5", key)["status"] == "completed"
+    assert request(api, "GET", task_path, admin)["client_id"] == created["client_id"]
+    request(api, "DELETE", task_path + "?purge=true", key)
+    assert request(api, "GET", path, admin)["requests_remaining"] == 0
+    request(api, "POST", PROMPTS, key, {"prompt": "go"}, 429)
+    changed = request(api, "PATCH", path, admin, {"request_limit": 2})
+    assert changed["requests_remaining"] == 1
+    listing = json.dumps(request(api, "GET", "/v1/users", "admin"))
+    assert key not in listing and "digest" not in listing and "api_key" not in listing
+    request(api, "POST", PROMPTS, key, {"prompt": "again"}, 202)
+    request(api, "DELETE", path, admin)
+    request(api, "GET", PROMPTS, key, expected=401)
+    report = request(api, "GET", "/v1/stats", admin)
+    assert report["users"][0]["client_id"] == created["client_id"]
+    assert report["users"][0]["name"] is None
+
+
+def test_admin_star_configuration(fleet):
+    node = fleet.node()
+    api = fleet.central()
+    admin = fleet.cli("users", "create", "--name", "fleet-manager", "--role", "admin")["api_key"]
+    path = "/v1/stars/extra"
+    config = {"ip": HOST, "port": node.server_port, "scheme": "http"}
+    request(api, "PUT", path, fleet.client, config, 403)
+    request(api, "PUT", path, admin, dict(config, ip="192.0.2.1"), 400)
+    assert request(api, "PUT", path, admin, config) == {"star_id": "extra", **config}
+    assert len(request(api, "GET", "/v1/stars", admin)["stars"]) == 2
+    request(api, "DELETE", path, fleet.client, expected=403)
+    request(api, "DELETE", path, admin)
+    request(api, "DELETE", path, admin, expected=404)
+    assert len(fleet.cli("stars", "list")["stars"]) == 1
+
+
+
+def test_star_idempotency_capacity_and_cancellation(fleet):
+    node = fleet.node(delay=5)
+    payload = {"task_id": str(uuid4()), "service": "mock", "prompt": "Hello"}
+    with ThreadPoolExecutor(4) as pool:
+        ids = list(pool.map(lambda _: request(node, "POST", JOBS, "internal", payload, 202)["job_id"], range(4)))
+    assert len(set(ids)) == 1 and ids[0] != payload["task_id"]
+    request(node, "POST", JOBS, "internal", dict(payload, task_id=str(uuid4())), 409)
+    path = JOBS + "/" + ids[0]
+    assert request(node, "GET", path, "internal")["uuid"] == payload["task_id"]
+    assert request(node, "DELETE", path, "internal")["status"] == "cancelled"
+    assert request(node, "POST", JOBS, "internal", payload, 202)["status"] == "cancelled"
+    assert len(request(node, "GET", JOBS, "internal")["items"]) == 1
+
+
+def test_queue_expiry_and_no_head_of_line_blocking(fleet):
+    first = fleet.node(delay=None)
+    fleet.node("second")
+    api = fleet.central(queue_timeout=2, max_queue=1)
+    blocked = fleet.submit(target_star="first")
+    request(api, "POST", PROMPTS, fleet.client, {"prompt": "extra"}, 429)
+    assert fleet.read(blocked, 5)["status"] == "expired"
+    api.tasks.max_queue = 10
+    blocked = fleet.submit(target_star="first", priority=9)
+    ready = fleet.submit("answer", type="vision")
+    assert fleet.read(ready, 5)["star_id"] == "second"
+    assert request(api, "DELETE", blocked, fleet.client)["status"] == "cancelled"
+    request(api, "DELETE", blocked, fleet.client, expected=409)
+    assert request(first, "GET", JOBS, "internal")["items"] == []
+
+
+def test_polaris_restart_and_result_retention(fleet):
+    node = fleet.node(delay=0.5)
+    api = fleet.central()
+    path = fleet.submit("caffè", type="llm", service="mock")
+    until(lambda: fleet.read(path)["status"] == "running")
+    before = fleet.read(path)
+    fleet.stop(api)
+    fleet.central()
+    result = fleet.read(path, 5)
+    assert result["job_id"] == before["job_id"] and result["attempts"] == 1
+    assert result["status"] == "completed" and result["output"]["text"] == "caffè"
+    assert result["created_at"] <= result["datetime_start"] <= result["datetime_end"]
+    assert result["prompt"] == "caffè" and result["type"] == "llm"
+    fleet.stop(node)
+    assert fleet.read(path) == result
+
+
+def test_lost_ack_and_full_node(fleet, monkeypatch):
+    first = fleet.node()
+    second = fleet.node("second")
+    original = fleet.probe.request
+    accepted = []
+
+    def unreliable(node, method, path, payload=None):
+        if method == "POST" and node.star_id == "first":
+            return 409, {"error": "no_free_slots"}
+        status, reply = original(node, method, path, payload)
+        if method == "POST":
+            accepted.append(reply["job_id"])
+            if len(accepted) == 1:
+                raise TimeoutError
+        return status, reply
+
+    monkeypatch.setattr(fleet.probe, "request", unreliable)
+    fleet.central()
+    result = fleet.read(fleet.submit(), 5)
+    assert result["status"] == "completed" and result["attempts"] == 1
+    assert accepted == [result["job_id"], result["job_id"]]
+    assert not request(first, "GET", JOBS, "internal")["items"]
+    assert len(request(second, "GET", JOBS, "internal")["items"]) == 1
+
+
+def test_running_cancellation_and_timeout(fleet):
+    node = fleet.node(delay=4)
+    api = fleet.central()
+    path = fleet.submit()
+    until(lambda: fleet.read(path)["status"] == "running")
+    job = JOBS + "/" + fleet.read(path)["job_id"]
+    request(api, "DELETE", path, fleet.client)
+    until(lambda: request(node, "GET", job, "internal")["status"] == "cancelled")
+    result = fleet.read(fleet.submit(timeout_s=1), 5)
+    assert result["status"] == "failed" and result["error"]["code"] == "timeout"
+    assert fleet.read(path)["status"] == "cancelled"
+
+
+def test_lost_star_and_restart(fleet):
+    first = fleet.node(delay=5)
+    fleet.node("second")
+    fleet.central()
+    path = fleet.submit()
+    until(lambda: fleet.read(path)["status"] == "running")
+    job = fleet.read(path)["job_id"]
+    fleet.stop(first)
+    result = fleet.read(path, 8)
+    assert result["status"] == "completed" and result["attempts"] == 2
+    assert result["star_id"] == "second" and result["job_id"] != job
+    restarted = fleet.node()
+    assert request(restarted, "GET", JOBS + "/" + job, "internal")["error"]["code"] == "star_restarted"
+
+
+def test_hundred_tasks(fleet):
+    nodes = [fleet.node(str(i), delay=0.15, slots=2) for i in range(3)]
+    api = fleet.central(rate_limit=100)
+    assert request(api, "GET", "/v1/health", "")["status"] == "ok"
+    assert all(request(node, "GET", "/v1/health", "")["status"] == "ok" for node in nodes)
+    paths = [fleet.submit(str(i)) for i in range(100)]
+    results = [fleet.read(path, 10) for path in paths]
+    assert all(r["status"] == "completed" for r in results)
+    assert [r["output"]["text"] for r in results] == list(map(str, range(100)))
+    counts = Counter(r["star_id"] for r in results)
+    assert len(counts) == 3 and min(counts.values()) >= 20
+    events = []
+    for item in results:
+        events.extend([(item["datetime_start"], 1), (item["datetime_end"], -1)])
+    running = peak = 0
+    for _, delta in sorted(events):
+        running += delta
+        peak = max(peak, running)
+    assert peak <= 6
+    items = request(api, "GET", PROMPTS + "?limit=100", fleet.client)["items"]
+    assert len(items) == 100 and "prompt" not in items[0]
+    for i, node in enumerate(nodes):
+        with node.jobs.lock:
+            rows = node.jobs.db.execute("SELECT started_at,finished_at FROM jobs").fetchall()
+        assert len(rows) == counts[str(i)]
+        changes = [(start, 1) for start, _ in rows] + [(end, -1) for _, end in rows]
+        running = 0
+        for _, delta in sorted(changes):
+            running += delta
+            assert running <= 2
+
+
+def test_gpu_telemetry_with_unavailable_memory(monkeypatch):
+    resources = star.Resources()
+    resources.nvidia_smi = "nvidia-smi"
+    output = "0, 77, [N/A], [N/A], 67\n1, 23, 100, 500, 33\n"
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess([], 0, output))
+    devices = [gpu for gpu in resources.gpu_sample() if gpu["vendor"] == "nvidia"]
+    assert devices[0]["busy_percent"] == 77 and devices[0]["memory_total_bytes"] is None
+    assert devices[1]["memory_used_bytes"] == 100 * 1024**2 and devices[1]["temperature_c"] == 33
+
+
+def test_ollama_preload_and_native_confirmation(fleet, monkeypatch):
+    node = fleet.node(delay=None)
+    node.probe_interval = 0.01
+    node.backends["ollama"] = star.Backend("http", HOST, 11434, None)
+    engines = node.engines
+    profile = star.Profile("ollama", "local:1", "ollama.service", ("llm",))
+    engines.profiles["ollama", profile.model] = profile
+    calls = []
+
+    def native(self, path, timeout, tls, data=None):
+        calls.append((path, data))
+        if path == "/api/tags":
+            return {"models": [{"name": "local:1"}]}
+        if path == "/api/ps":
+            return {"models": [{"name": "local:1"}] if any(p == "/api/generate" for p, _ in calls) else []}
+        if path == "/api/generate":
+            assert data == {"model": "local:1", "stream": False, "keep_alive": -1}
+            return {"done": True}
+        assert path == "/api/show"
+        return {"capabilities": ["completion"]}
+
+    monkeypatch.setattr(star.Backend, "json_call", native)
+    monkeypatch.setattr(engines, "start_profile", lambda _: None)
+    with ThreadPoolExecutor(1) as pool:
+        engines.refresh(pool)
+        assert not node.ready_backends
+        engines.request({"service": "ollama", "model": "local:1"})
+        engines.switch(profile, pool, Event())
+    assert engines.activation["status"] == "ready"
+    assert node.ready_backends[0].models == ("local:1",)
+
+
+
+def test_resource_routing_and_active_job_inventory(fleet):
+    hot = fleet.node("hot", delay=0.5)
+    cold = fleet.node("cold", delay=0.5)
+    hot.engines.load = {"cpu_percent": 96, "ram_percent": 89, "temperatures_c": {"cpu": 87}}
+    cold.engines.load = {"cpu_percent": 15, "ram_percent": 24, "temperatures_c": {"cpu": 45}}
+    api = fleet.central()
+    path = fleet.submit()
+    until(lambda: fleet.read(path)["status"] == "running")
+    probe = request(api, "GET", "/v1/stars?probe=true", "admin")["stars"][1]["probe"]
+    assert probe["load"] == cold.engines.load
+    assert probe["jobs"][0]["task_id"] == path.split("/")[-1]
+    assert "prompt" not in probe["jobs"][0]
+    assert fleet.read(path, 5)["star_id"] == "cold"
+
+
+def test_engine_catalog_and_control_guards(fleet, monkeypatch):
+    node = fleet.node(delay=None)
+    manager = node.engines
+    replies = {
+        "/api/tags": {"models": [{"name": "local:1"}, {"name": "local:2"}]},
+        "/api/ps": {"models": [{"name": "local:1"}]},
+        "/api/show": {"capabilities": ["completion", "vision"]},
+        "/v1/models": {"data": [{"owned_by": "unsloth-studio", "id": "vl", "loaded": False}]},
+    }
+    monkeypatch.setattr(manager, "fetch", lambda service, path, data=None: replies[path])
+    models = manager.discover("ollama")["models"]
+    assert models[0]["ready"] and "vision" in models[0]["types"] and not models[1]["ready"]
+    assert not manager.discover("unsloth")["models"][0]["loaded"]
+    profile = star.Profile("unsloth", "vl", "vision.service", ("vision",))
+    manager.profiles["unsloth", "vl"] = profile
+    manager.services = {"unsloth": manager.discover("unsloth")}
+    api = fleet.central()
+    path = "/v1/stars/first/activate"
+    target = {"service": "unsloth", "model": "vl"}
+    request(api, "POST", path, fleet.client, target, 403)
+    request(api, "POST", path, "admin", dict(target, unit="something.service"), 400)
+    request(api, "POST", path, "admin", dict(target, model="unknown"), 422)
+    node.jobs.busy = 1
+    request(api, "POST", path, "admin", target, 409)
+    node.jobs.busy = 0
+    assert request(api, "POST", path, "admin", target, 202)["status"] == "loading"
+    assert request(api, "POST", path, "admin", target, 202)["status"] == "loading"
+    assert request(node, "GET", "/v1/status", "internal", expected=503)["state"] == "switching"
+    request(node, "POST", JOBS, "internal", {**target, "task_id": str(uuid4()), "prompt": "go"}, 409)
+    calls = []
+
+    def stuck(action, unit):
+        calls.append(action)
+        return "loaded" if action == "LoadState" else "active"
+
+    monkeypatch.setattr(manager, "systemctl", stuck)
+    node.backends["unsloth"] = star.Backend("http", HOST, 8888, None)
+    with ThreadPoolExecutor(1) as pool:
+        manager.switch(profile, pool, Event())
+    assert "start" not in calls
+    assert manager.activation["error"] == "engine_not_stopped"
+    request(api, "POST", path, "admin", target, 409)
+
+
+def test_mixed_queue_with_model_switches(fleet, monkeypatch):
+    workflow = {"1": {"inputs": {"text": "template"}}, "2": {"inputs": {"unet_name": "video.safetensors"}}}
+    (fleet.path / "video.json").write_text(json.dumps(workflow))
+    config = fleet.path / "engines.json"
+    config.write_text(json.dumps({"profiles": [
+        {"service": "ds4", "model": "flash", "unit": "ds4.service"},
+        {"service": "unsloth", "model": "vl", "unit": "unsloth.service", "types": ["vision"]},
+        {"service": "comfy", "model": "video.safetensors", "unit": "comfy.service", "types": ["video"],
+         "folder": "diffusion_models", "workflow": "video.json", "prompt_node": "1"},
+    ]}))
+    profiles = star.load_profiles(config)
+    transitions, generated, premature = [], [], []
+
+    class ChatHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            generated.append(data["model"])
+            time.sleep(0.06)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"choices":[{"message":{"content":"done"}}]}')
+
+    chat = fleet.start(ThreadingHTTPServer((HOST, 0), ChatHandler))
+    stop = Event()
+    monitors = []
+
+    def setup(name):
+        node = fleet.node(name, delay=None)
+        node.backends = {k: star.Backend("http", HOST, chat.server_port, None)
+                         for k in ("ds4", "unsloth", "comfy")}
+        node.probe_interval = 0.04
+        manager = node.engines
+        manager.profiles = profiles
+        current = "ds4"
+        ready_at = 0.0
+
+        def control(action, unit):
+            nonlocal current, ready_at
+            service = unit.removesuffix(".service")
+            if action == "LoadState":
+                return "loaded"
+            if action == "ActiveState":
+                return "active" if service == current else "inactive"
+            if action == "stop":
+                assert not node.jobs.busy
+                current = None
+            if action == "start":
+                assert current is None
+                transitions.append((name, service))
+                current = service
+                ready_at = time.monotonic() + 0.2
+            return ""
+
+        def catalog(service, path, data=None):
+            if current != service:
+                raise ConnectionRefusedError
+            if service == "ds4":
+                return {"data": [{"id": "flash", "owned_by": "ds4.c"}]}
+            if service == "unsloth":
+                return {"data": [{"id": "vl", "owned_by": "unsloth-studio",
+                                  "loaded": time.monotonic() >= ready_at}]}
+            if path == "/prompt":
+                return {"exec_info": {"queue_remaining": 0}}
+            if path == "/models":
+                return ["diffusion_models"]
+            return ["video.safetensors"] if time.monotonic() >= ready_at else []
+
+        def observed(active, model, data, event):
+            if current != active.service or time.monotonic() < ready_at:
+                premature.append(model)
+            return generate(active, model, data, event)
+
+        generate = node.jobs.generate
+        monkeypatch.setattr(node.jobs, "generate", observed)
+        monkeypatch.setattr(manager, "systemctl", control)
+        monkeypatch.setattr(manager, "check_ports", lambda: None)
+        monkeypatch.setattr(manager, "fetch", catalog)
+        monitor = Thread(target=node.monitor_backends, args=(stop,), daemon=True)
+        monitors.append(monitor)
+        monitor.start()
+        until(lambda: node.ready_backends)
+        return node
+
+    def comfy_call(self, path, timeout, tls, data=None):
+        if path == "/prompt":
+            assert data["prompt"]["1"]["inputs"]["text"] == "a sunset"
+            return {"prompt_id": "video-job"}
+        assert path == "/history/video-job"
+        return {"video-job": {"status": {"completed": True}, "outputs": {"3": {"filename": "sunset.mp4"}}}}
+
+    monkeypatch.setattr(star.Backend, "json_call", comfy_call)
+    try:
+        nodes = [setup(str(i)) for i in range(3)]
+        api = fleet.central()
+        until(lambda: len(api.tasks.snapshot) == 3)
+        paths = [fleet.submit(str(i)) for i in range(10)]
+        paths += [fleet.submit("read", type="vision", service="unsloth", model="vl") for _ in range(2)]
+        paths.append(fleet.submit("a sunset", type="video"))
+        results = [fleet.read(path, 8) for path in paths]
+        assert all(r["status"] == "completed" for r in results)
+        assert Counter(generated) == {"flash": 10, "vl": 2}
+        assert results[-1]["output"]["outputs"]["3"]["filename"] == "sunset.mp4"
+        assert not premature
+        assert sorted(s for _, s in transitions) == ["comfy", "unsloth"]
+        assert len({name for name, _ in transitions}) == 2
+        assert all(node.jobs.busy == 0 for node in nodes)
+    finally:
+        stop.set()
+        for monitor in monitors:
+            monitor.join(timeout=3)
+
+
+
+@pytest.mark.parametrize("service", ["ds4", "unsloth"])
+def test_chat_and_usage(fleet, service):
+    received = []
+
+    class BackendHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.append((self.path, self.headers["Authorization"], payload))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "choices": [{"message": {"content": "56"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+            }).encode())
+
+    backend = fleet.start(ThreadingHTTPServer((HOST, 0), BackendHandler))
+    node = fleet.node(delay=None)
+    upstream = star.Backend("http", HOST, backend.server_port, "upstream")
+    node.ready_backends = (star.ReadyBackend(service, upstream, ("model",)),)
+    fleet.central()
+    path = fleet.submit("7 * 8?", params={"temperature": 0.1})
+    result = request(fleet.api, "GET", path + "?wait=5&include_raw=false", fleet.client)
+    assert received == [("/v1/chat/completions", "Bearer upstream", {
+        "messages": [{"role": "user", "content": "7 * 8?"}], "model": "model",
+        "stream": False, "temperature": 0.1
+    })]
+    output = result["output"]
+    assert output["text"] == "56" and output["usage"]["completion_tokens"] == 2
+    assert "raw" not in output and "raw" in fleet.read(path)["output"]
+    assert output["served_by"]["service"] == service
+    stats = request(fleet.api, "GET", "/v1/stats", "admin")
+    assert stats["totals"]["input_tokens"] == 10 and stats["totals"]["output_tokens"] == 2
+    assert stats["totals"]["usage_reports"] == 1
+    assert stats["users"][0]["name"] == "alpha" and stats["stars"][0]["star_id"] == "first"
+    assert stats["types"][0]["avg_inference_ms"] >= 0
+    assert "7 * 8?" not in json.dumps(stats)
+    assert fleet.cli("stats", "--since", result["created_at"])["totals"] == stats["totals"]
+    assert fleet.cli("stats", "--until", result["created_at"])["totals"]["requests"] == 0

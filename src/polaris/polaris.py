@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Polaris node registry and status API (Python 3.11+, standard library only)."""
+"""Polaris task queue, scheduler and Star registry (Python 3.11+, standard library only)."""
 
 from __future__ import annotations
 
@@ -9,22 +9,29 @@ import hmac
 import http.client
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
 import socket
+import sqlite3
 import ssl
 import subprocess
+import sys
 import time
+from collections import Counter
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from threading import Condition, Event, Thread
 from typing import Callable, TypeVar
 from urllib.parse import parse_qs
+from uuid import UUID, uuid4
 
 
 DEFAULT_REGISTRY = Path(__file__).resolve().with_name("stars.json")
@@ -106,7 +113,7 @@ def write_atomic(path: Path, contents: bytes) -> None:
 def locked_path(path: Path) -> Iterator[None]:
     # Keep one lock file for all writers. Deleting it after a write could split the lock.
     with path.with_name(f"{path.name}.lock").open("a+b") as lock:
-        if os.name == "nt":
+        if sys.platform == "win32":
             import msvcrt
 
             lock.seek(0)
@@ -119,6 +126,10 @@ def locked_path(path: Path) -> Iterator[None]:
         yield
 
 
+class UnknownStar(ValueError):
+    pass
+
+
 def update_registry(path: Path, star_id: str, replacement: Star | None) -> None:
     with locked_path(path):
         stars = load_registry(path)
@@ -126,7 +137,7 @@ def update_registry(path: Path, star_id: str, replacement: Star | None) -> None:
             stars[star_id] = replacement
         else:
             if star_id not in stars:
-                raise ValueError(f"unknown node: {star_id}")
+                raise UnknownStar(f"unknown node: {star_id}")
             del stars[star_id]
         payload = {"stars": [asdict(star) for star in stars.values()]}
         write_atomic(path, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
@@ -152,7 +163,7 @@ def openssl(*args: str | Path) -> bytes:
 
 
 def certificate_ips(ips: tuple[str, ...]) -> tuple[str, ...]:
-    addresses = {}
+    addresses: dict[str, None] = {}
     for ip in ips:
         address = ipaddress.ip_address(ip)
         if address.is_unspecified or "%" in ip:
@@ -288,34 +299,63 @@ class NodeProbe:
         self.timeout = timeout
         self.tls = tls
 
-    def __call__(self, star: Star) -> dict[str, object]:
-        headers = {"Authorization": self.authorization, "Accept": "application/json"}
+    def request(self, star: Star, method: str, path: str, payload: str | None = None) -> tuple[int, dict]:
+        headers = {"Authorization": self.authorization, "Accept": "application/json",
+                   "Content-Type": "application/json"}
         connection: http.client.HTTPConnection
         if star.scheme == "https":
             connection = http.client.HTTPSConnection(star.ip, star.port, timeout=self.timeout, context=self.tls)
         else:
             connection = http.client.HTTPConnection(star.ip, star.port, timeout=self.timeout)
         try:
-            connection.request("GET", "/v1/status", headers=headers)
+            connection.request(method, path, body=payload.encode() if payload else None, headers=headers)
             with connection.getresponse() as response:
-                if response.status not in {200, 503}:
-                    return {"status": "unavailable", "http_status": response.status}
-                body = response.read(MAX_STATUS_BYTES + 1)
-                if len(body) > MAX_STATUS_BYTES:
-                    raise ValueError("status response too large")
+                limit = MAX_STATUS_BYTES if path == "/v1/status" else 32_000_000
+                body = response.read(limit + 1)
+                if len(body) > limit:
+                    raise ValueError("Star response too large")
                 data = json.loads(body)
-                if isinstance(data, dict):
-                    if response.status == 503 and data.get("status") == "unavailable":
-                        reason = data.get("reason")
-                        return {"status": "unavailable", "reason": reason if isinstance(reason, str) else None}
-                    service, models = data.get("service"), data.get("models")
-                    if (
-                        response.status == 200 and data.get("status") == "ready"
-                        and isinstance(service, str) and service
-                        and isinstance(models, list) and models and all(isinstance(model, str) for model in models)
-                    ):
-                        return {"status": "ready", "service": service, "models": models}
-                raise ValueError("invalid status response")
+                if not isinstance(data, dict):
+                    raise ValueError("invalid Star response")
+                return response.status, data
+        finally:
+            connection.close()
+
+    def __call__(self, star: Star) -> dict:
+        try:
+            status, data = self.request(star, "GET", "/v1/status")
+            result: dict = {}
+            if status == 503 and data.get("status") == "unavailable":
+                result.update(status="unavailable", reason=data.get("reason"))
+            elif status == 200 and data.get("status") == "ready":
+                service, models = data.get("service"), data.get("models")
+                if (not isinstance(service, str) or not service or not isinstance(models, list)
+                        or not models or not all(isinstance(m, str) for m in models)):
+                    raise ValueError("invalid status response")
+                result.update(status="ready", service=service, models=models)
+            else:
+                return {"status": "unavailable", "http_status": status}
+            total, busy, types = data.get("slots_total"), data.get("slots_busy"), data.get("types")
+            if (type(total) is int and type(busy) is int and 0 <= busy <= total
+                    and isinstance(types, list) and all(isinstance(t, str) for t in types)):
+                result.update(slots_total=total, slots_busy=busy, types=types)
+            services = data.get("services", [])
+            if not isinstance(services, list):
+                raise ValueError("invalid service inventory")
+            for engine in services:
+                if (not isinstance(engine, dict) or not isinstance(engine.get("name"), str)
+                        or not isinstance(engine.get("models"), list)):
+                    raise ValueError("invalid engine")
+                for model in engine["models"]:
+                    if (not isinstance(model, dict) or not isinstance(model.get("id"), str)
+                            or not isinstance(model.get("types"), list)
+                            or not all(isinstance(k, str) for k in model["types"])):
+                        raise ValueError("invalid model")
+            for field, expected in (("services", list), ("jobs", list), ("load", dict),
+                                    ("activation", dict), ("state", str), ("ready_services", list)):
+                if isinstance(data.get(field), expected):
+                    result[field] = data[field]
+            return result
         except ssl.SSLError:
             return {"status": "unreachable", "reason": "tls_error"}
         except TimeoutError:
@@ -324,8 +364,709 @@ class NodeProbe:
             return {"status": "unreachable", "reason": "connection_error"}
         except (ValueError, RecursionError):
             return {"status": "unavailable", "reason": "invalid_status_response"}
-        finally:
-            connection.close()
+
+
+TERMINAL = {"completed", "failed", "cancelled", "expired"}
+NETWORK_ERRORS = (OSError, ValueError, RecursionError, http.client.HTTPException)
+LOG = logging.getLogger("polaris")
+
+
+def utc_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="microseconds")
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, code: str) -> None:
+        super().__init__(code)
+        self.status = status
+        self.code = code
+
+
+def validate_prompt(data: dict) -> None:
+    if ("prompt" in data) == ("messages" in data):
+        raise ApiError(400, "provide_prompt_or_messages")
+    if "prompt" in data and (not isinstance(data["prompt"], str) or not data["prompt"].strip()):
+        raise ApiError(400, "invalid_prompt")
+    if "messages" in data:
+        messages = data["messages"]
+        if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
+            raise ApiError(400, "invalid_messages")
+    for field in ("service", "model", "target_star"):
+        value = data.get(field)
+        if value is not None and (not isinstance(value, str) or not value.strip() or not value.isprintable()):
+            raise ApiError(400, f"invalid_{field}")
+    if data.get("service") not in (None, "ds4", "unsloth", "ollama", "comfy", "mock"):
+        raise ApiError(422, "unknown_service")
+    if data.get("service") == "comfy" and ("prompt" not in data or data.get("params")):
+        raise ApiError(400, "expected_workflow_prompt")
+    if data.get("type", "llm") not in ("llm", "vision", "sound", "video", "image"):
+        raise ApiError(422, "unsupported_type")
+    for field, low, high in (("priority", 0, 9), ("timeout_s", 1, 86400)):
+        if field in data and (type(data[field]) is not int or not low <= data[field] <= high):
+            raise ApiError(400, f"invalid_{field}")
+    params = data.get("params", {})
+    if not isinstance(params, dict) or not isinstance(data.get("metadata", {}), dict):
+        raise ApiError(400, "invalid_parameters")
+    if {"messages", "model", "prompt", "stream"} & params.keys():
+        raise ApiError(400, "reserved_parameter")
+
+
+def open_database(path: Path) -> sqlite3.Connection:
+    path.touch(mode=0o600, exist_ok=True)
+    db = sqlite3.connect(path, check_same_thread=False)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        PRAGMA journal_mode=WAL;
+        PRAGMA foreign_keys=ON;
+        CREATE TABLE IF NOT EXISTS clients (
+            client_id TEXT PRIMARY KEY, name TEXT NOT NULL, digest TEXT UNIQUE NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS tasks (
+            uuid TEXT PRIMARY KEY, client_id TEXT NOT NULL, type TEXT NOT NULL, prompt TEXT,
+            messages TEXT, service TEXT, model TEXT, target_star TEXT, params TEXT, metadata TEXT,
+            priority INTEGER, timeout_s INTEGER, status TEXT NOT NULL, attempts INTEGER DEFAULT 0,
+            star_id TEXT, job_id TEXT, created_at TEXT, dispatched_at TEXT,
+            datetime_start TEXT, datetime_end TEXT, output TEXT, error TEXT
+        );
+        CREATE INDEX IF NOT EXISTS queue ON tasks(status, priority DESC, created_at);
+        CREATE INDEX IF NOT EXISTS client_tasks ON tasks(client_id,created_at);
+        CREATE INDEX IF NOT EXISTS age ON tasks(datetime_end);
+        CREATE TABLE IF NOT EXISTS assignments (
+            task_id TEXT REFERENCES tasks(uuid) ON DELETE CASCADE,
+            star_id TEXT, job_id TEXT, service TEXT, state TEXT, updated_at TEXT,
+            PRIMARY KEY(task_id, star_id)
+        );
+        CREATE INDEX IF NOT EXISTS active ON assignments(state, updated_at);
+    """)
+    # Serialize the upgrade with concurrent server and CLI starts. Existing keys
+    # keep their UUIDs and inherit the number of submissions still on record.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(clients)")}
+        if "role" not in columns:
+            db.execute("ALTER TABLE clients ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
+            db.execute("ALTER TABLE clients ADD COLUMN valid_from TEXT")
+            db.execute("ALTER TABLE clients ADD COLUMN valid_until TEXT")
+            db.execute("ALTER TABLE clients ADD COLUMN request_limit INTEGER")
+            db.execute("ALTER TABLE clients ADD COLUMN requests_used INTEGER NOT NULL DEFAULT 0")
+            db.execute("""UPDATE clients SET requests_used=(
+                SELECT count(*) FROM tasks WHERE tasks.client_id=clients.client_id)""")
+    return db
+
+
+USER_FIELDS = ("name", "role", "valid_from", "valid_until", "request_limit")
+USER_COLUMNS = "client_id,name,role,valid_from,valid_until,request_limit,requests_used"
+
+
+def timestamp(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            moment = datetime.fromisoformat(value)
+            if moment.tzinfo is not None:
+                return moment.astimezone(UTC).isoformat(timespec="microseconds")
+        except (ValueError, OverflowError):
+            pass
+    raise ApiError(400, "expected_iso_timestamp_with_timezone")
+
+
+def time_range(start: object, end: object) -> tuple[str | None, str | None]:
+    first, last = timestamp(start), timestamp(end)
+    if first and last and first >= last:
+        raise ApiError(400, "invalid_time_range")
+    return first, last
+
+
+def user_view(row: sqlite3.Row) -> dict:
+    item = dict(row)
+    limit = row["request_limit"]
+    item["requests_remaining"] = None if limit is None else max(0, limit - row["requests_used"])
+    return item
+
+
+def users(db: sqlite3.Connection) -> dict:
+    rows = db.execute(f"SELECT {USER_COLUMNS} FROM clients ORDER BY name,client_id")
+    return {"users": [user_view(row) for row in rows]}
+
+
+def get_user(db: sqlite3.Connection, client_id: str) -> dict:
+    row = db.execute(f"SELECT {USER_COLUMNS} FROM clients WHERE client_id=?", (client_id,)).fetchone()
+    if not row:
+        raise ApiError(404, "user_not_found")
+    return user_view(row)
+
+
+def save_user(db: sqlite3.Connection, changes: dict, client_id: str | None = None) -> dict:
+    if not changes or changes.keys() - set(USER_FIELDS):
+        raise ApiError(400, "invalid_user_fields")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        user = get_user(db, client_id) if client_id is not None else {"role": "user"}
+        user.update(changes)
+        name, role = user.get("name"), user.get("role")
+        if not isinstance(name, str) or not name.strip() or len(name) > 128 or not name.isprintable():
+            raise ApiError(400, "invalid_user_name")
+        if role not in ("admin", "user"):
+            raise ApiError(400, "invalid_role")
+        limit = user.get("request_limit")
+        if limit is not None and (type(limit) is not int or not 0 <= limit < 2**63):
+            raise ApiError(400, "invalid_request_limit")
+        start, end = time_range(user.get("valid_from"), user.get("valid_until"))
+        fields = (name.strip(), role, start, end, limit)
+        if client_id is None:
+            client_id, key = str(uuid4()), secrets.token_urlsafe(32)
+            digest = hashlib.sha256(key.encode()).hexdigest()
+            db.execute("""INSERT INTO clients
+                (name,role,valid_from,valid_until,request_limit,client_id,digest) VALUES (?,?,?,?,?,?,?)""",
+                       (*fields, client_id, digest))
+            return {**get_user(db, client_id), "api_key": key}
+        db.execute("""UPDATE clients SET name=?,role=?,valid_from=?,valid_until=?,request_limit=?
+                      WHERE client_id=?""", (*fields, client_id))
+        return get_user(db, client_id)
+
+
+def delete_user(db: sqlite3.Connection, client_id: str) -> dict:
+    with db:
+        if not db.execute("DELETE FROM clients WHERE client_id=?", (client_id,)).rowcount:
+            raise ApiError(404, "user_not_found")
+    return {"client_id": client_id, "status": "deleted"}
+
+
+def check_access(row: sqlite3.Row | None) -> sqlite3.Row:
+    if row is None:
+        raise ApiError(401, "authorization_required")
+    now = utc_now()
+    if row["valid_from"] and now < row["valid_from"]:
+        raise ApiError(403, "access_not_started")
+    if row["valid_until"] and now >= row["valid_until"]:
+        raise ApiError(403, "access_expired")
+    return row
+
+
+def statistics(db: sqlite3.Connection, since: object = None, until: object = None) -> dict:
+    first, last = time_range(since, until)
+    # Group only metadata. Count missing usage separately from a reported zero.
+    rows = db.execute("""
+        SELECT t.client_id,c.name,t.star_id,t.type,t.status,count(*) AS requests,
+            count(json_extract(t.output,'$.usage.prompt_tokens')) AS usage_reports,
+            total(json_extract(t.output,'$.usage.prompt_tokens')) AS input_tokens,
+            total(json_extract(t.output,'$.usage.completion_tokens')) AS output_tokens,
+            total(json_extract(t.output,'$.timing.inference_ms')) AS inference_ms,
+            count(json_extract(t.output,'$.timing.inference_ms')) AS timings
+        FROM tasks t LEFT JOIN clients c ON t.client_id=c.client_id
+        WHERE t.created_at>=? AND t.created_at<?
+        GROUP BY t.client_id,t.star_id,t.type,t.status
+    """, (first or "", last or "9999-12-31T23:59:59.999999+00:00"))
+    totals: dict = {}
+    by_user: dict[str, dict] = {}
+    by_star: dict[str | None, dict] = {}
+    by_type: dict[str, dict] = {}
+    for row in rows:
+        user = by_user.setdefault(row["client_id"], {"client_id": row["client_id"], "name": row["name"]})
+        star = by_star.setdefault(row["star_id"], {"star_id": row["star_id"]})
+        kind = by_type.setdefault(row["type"], {"type": row["type"]})
+        for bucket in (totals, user, star, kind):
+            statuses = bucket.setdefault("statuses", {})
+            statuses[row["status"]] = statuses.get(row["status"], 0) + row["requests"]
+            for field in ("requests", "usage_reports", "input_tokens", "output_tokens", "inference_ms", "timings"):
+                bucket[field] = bucket.get(field, 0) + int(row[field])
+    for bucket in (totals, *by_user.values(), *by_star.values(), *by_type.values()):
+        bucket.setdefault("statuses", {})
+        for field in ("requests", "usage_reports", "input_tokens", "output_tokens"):
+            bucket.setdefault(field, 0)
+        timings = bucket.pop("timings", 0)
+        elapsed = bucket.pop("inference_ms", 0)
+        bucket["avg_inference_ms"] = round(elapsed / timings, 2) if timings else None
+    return {"since": first, "until": last, "totals": totals, "users": list(by_user.values()),
+            "stars": list(by_star.values()), "types": list(by_type.values())}
+
+
+
+def task_view(row: sqlite3.Row, full: bool, raw: bool) -> dict:
+    item = dict(row)
+    item.update(task_id=row["uuid"], started_at=row["datetime_start"], finished_at=row["datetime_end"])
+    item["error"] = {"code": row["error"]} if row["error"] else None
+    item["metadata"] = json.loads(row["metadata"])
+    if full:
+        item["params"] = json.loads(row["params"])
+        item["input"] = ({"messages": json.loads(row["messages"])} if row["messages"]
+                         else {"prompt": row["prompt"]})
+        item.pop("messages")
+        if row["output"]:
+            output = json.loads(row["output"])
+            if not raw:
+                output.pop("raw", None)
+            item["output"] = output
+    else:
+        for field in ("params", "messages", "prompt", "output"):
+            item.pop(field, None)
+    return item
+
+
+class TaskQueue:
+    def __init__(self, registry: Path, probe: NodeProbe | None, poll_interval: float,
+                 queue_timeout: int, max_queue: int, max_attempts: int, offline_after: float,
+                 rate_limit: int) -> None:
+        self.registry = registry
+        self.probe = probe
+        self.db = open_database(registry.with_name("polaris.db"))
+        self.changed = Condition()
+        self.wake = Event()
+        self.stop = Event()
+        self.interval = poll_interval
+        self.queue_timeout = queue_timeout
+        self.max_queue = max_queue
+        self.max_attempts = max_attempts
+        self.rate_limit = rate_limit
+        self.offline_after = offline_after
+        self.last_poll: dict[tuple[str, str], float] = {}
+        self.snapshot: dict[Star, dict] = {}
+        self.switch_backoff: dict[tuple[Star, str, str], float] = {}
+        self.refresh_slots = False
+        self.thread = Thread(target=self.run, name="scheduler", daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        self.stop.set()
+        self.wake.set()
+        self.thread.join()
+        with self.changed:
+            self.changed.notify_all()
+            self.db.close()
+
+    def authenticate(self, header: str) -> sqlite3.Row:
+        if not header.startswith("Bearer ") or not header.isascii():
+            raise ApiError(401, "authorization_required")
+        digest = hashlib.sha256(header[7:].encode()).hexdigest()
+        with self.changed:
+            row = self.db.execute(f"SELECT {USER_COLUMNS} FROM clients WHERE digest=?", (digest,)).fetchone()
+            return check_access(row)
+
+    def submit(self, client: str, data: dict) -> dict:
+        validate_prompt(data)
+        if not self.probe:
+            raise ApiError(503, "star_token_not_configured")
+        stars = load_registry(self.registry)
+        target = data.get("target_star")
+        if not stars or (target and target not in stars):
+            raise ApiError(422, "no_registered_star")
+        kind = data.get("type", "llm")
+        candidates = [s for s in stars.values() if not target or s.star_id == target]
+        snapshot = self.snapshot
+        # An offline or busy node may become usable before the queue expires.
+        if all(snapshot.get(s, {}).get("status") == "ready" for s in candidates):
+            requested = {"service": data.get("service"), "model": data.get("model")}
+            if not any(self.compatible(requested, snapshot[s], kind)
+                       or self.profile(requested, snapshot[s], kind) for s in candidates):
+                raise ApiError(422, "unsupported_request")
+        task_id = str(uuid4())
+        with self.changed, self.db:
+            # Recheck access after reading the body, under the same write lock as
+            # the quota charge and task insert. A rejected request rolls both back.
+            self.db.execute("BEGIN IMMEDIATE")
+            row = check_access(self.db.execute(
+                f"SELECT {USER_COLUMNS} FROM clients WHERE client_id=?", (client,)
+            ).fetchone())
+            if row["request_limit"] is not None and row["requests_used"] >= row["request_limit"]:
+                raise ApiError(429, "request_limit_exceeded")
+            created = utc_now()
+            since = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+            recent = self.db.execute("SELECT count(*) FROM tasks WHERE client_id=? AND created_at>=?",
+                                     (client, since)).fetchone()[0]
+            if recent >= self.rate_limit:
+                raise ApiError(429, "rate_limit_exceeded")
+            if self.db.execute("SELECT count(*) FROM tasks WHERE status='queued'").fetchone()[0] >= self.max_queue:
+                raise ApiError(429, "queue_full")
+            self.db.execute("UPDATE clients SET requests_used=requests_used+1 WHERE client_id=?", (client,))
+            self.db.execute("""INSERT INTO tasks
+                (uuid,client_id,type,prompt,messages,service,model,target_star,params,metadata,
+                 priority,timeout_s,status,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'queued',?)""",
+                (task_id, client, kind, data.get("prompt"),
+                 json.dumps(data["messages"]) if "messages" in data else None,
+                 data.get("service"), data.get("model"), target,
+                 json.dumps(data.get("params", {})), json.dumps(data.get("metadata", {})),
+                 data.get("priority", 5), data.get("timeout_s", 600), created))
+        self.wake.set()
+        return {"uuid": task_id, "task_id": task_id, "status": "queued", "created_at": created}
+
+    def detail(self, client: str, task_id: str, wait: int, raw: bool, delete: bool, purge: bool) -> dict:
+        deadline = time.monotonic() + wait
+        with self.changed:
+            while True:
+                row = self.db.execute("SELECT * FROM tasks WHERE uuid=?", (task_id,)).fetchone()
+                if not row or (client != "admin" and row["client_id"] != client):
+                    raise ApiError(404, "task_not_found")
+                if delete:
+                    with self.db:
+                        if row["status"] in TERMINAL:
+                            if not purge:
+                                raise ApiError(409, "terminal_task")
+                            self.db.execute("DELETE FROM tasks WHERE uuid=?", (task_id,))
+                            return {"task_id": task_id, "status": "purged"}
+                        self.finish(task_id, "cancelled")
+                    self.wake.set()
+                    delete = False
+                    continue
+                remaining = deadline - time.monotonic()
+                if row["status"] in TERMINAL or remaining <= 0:
+                    return task_view(row, True, raw)
+                self.changed.wait(remaining)
+                if self.stop.is_set():
+                    raise ApiError(503, "shutting_down")
+
+    def list_tasks(self, client: str, query: dict[str, str]) -> dict:
+        limit = int(query.get("limit", "50"))
+        if not 1 <= limit <= 500:
+            raise ApiError(400, "invalid_limit")
+        filters = {"status": "status=?", "service": "service=?", "model": "model=?", "star_id": "star_id=?",
+                   "since": "created_at>=?", "until": "created_at<=?", "cursor": "rowid<?"}
+        where = ["1"] if client == "admin" else ["client_id=?"]
+        values: list[str | int] = [] if client == "admin" else [client]
+        for key, clause in filters.items():
+            if key in query:
+                where.append(clause)
+                values.append(int(query[key]) if key == "cursor" else query[key])
+        full = query.get("full") == "true"
+        with self.changed:
+            columns = "*" if full else ("uuid,client_id,type,service,model,target_star,metadata,priority,timeout_s,"
+                                        "status,attempts,star_id,job_id,created_at,dispatched_at,"
+                                        "datetime_start,datetime_end,error")
+            rows = self.db.execute("SELECT rowid, " + columns + " FROM tasks WHERE " + " AND ".join(where)
+                                   + " ORDER BY rowid DESC LIMIT ?", (*values, limit + 1))
+            items: list[dict] = []
+            cursor = None
+            for row in rows:
+                if len(items) == limit:
+                    cursor = str(items[-1]["rowid"])
+                    break
+                items.append(task_view(row, full, query.get("include_raw") != "false"))
+            for item in items:
+                item.pop("rowid")
+        return {"items": items, "next_cursor": cursor}
+
+    def finish(self, task_id: str, status: str, error: str | None = None, output: str | None = None) -> None:
+        # Caller holds the transaction lock. A late reply cannot overwrite a terminal task.
+        self.db.execute("""UPDATE tasks SET status=?,error=?,output=?,datetime_end=?
+                           WHERE uuid=? AND datetime_end IS NULL""", (status, error, output, utc_now(), task_id))
+        self.db.execute("""UPDATE assignments SET state='cancel' WHERE task_id=? AND state='active'""", (task_id,))
+        self.changed.notify_all()
+
+    @staticmethod
+    def compatible(task: dict | sqlite3.Row, status: dict, kind: str) -> bool:
+        if (status.get("status") != "ready" or kind not in status.get("types", [])
+                or task["service"] not in (None, status["service"])):
+            return False
+        for service in status.get("services", []):
+            if service["name"] == status["service"]:
+                return any(m.get("ready") and kind in m["types"] and task["model"] in (None, m["id"])
+                           for m in service["models"])
+        return task["model"] is None or task["model"] in status["models"]
+
+    @staticmethod
+    def profile(task: dict | sqlite3.Row, info: dict, kind: str) -> tuple[str, str] | None:
+        for service in info.get("services", []):
+            if task["service"] not in (None, service["name"]):
+                continue
+            for model in service["models"]:
+                if (model.get("managed") is True and kind in model["types"]
+                        and task["model"] in (None, model["id"])):
+                    return service["name"], model["id"]
+        return None
+
+    def rank(self, star: Star, slots: int) -> tuple[float, float]:
+        info = self.snapshot[star]
+        load = info.get("load", {})
+        readings = [load.get("cpu_percent"), load.get("ram_percent")]
+        devices = load.get("gpus")
+        if isinstance(devices, list):
+            for gpu in devices:
+                if isinstance(gpu, dict):
+                    readings.extend((gpu.get("busy_percent"), gpu.get("temperature_c")))
+        temperatures = load.get("temperatures_c")
+        if isinstance(temperatures, dict):
+            readings.append(max((t for t in temperatures.values() if type(t) in (float, int)), default=None))
+        values = [v for v in readings if type(v) in (float, int) and 0 <= v <= 150]
+        pressure = sum(values) / len(values) if values else 50.0
+        return -slots / info["slots_total"], pressure
+
+    def prepare(self, task: sqlite3.Row, free: dict[Star, int], excluded: set[str], demand: int) -> None:
+        assert self.probe
+        kind = task["type"]
+        choices = []
+        warm_slots = 0
+        for star, info in self.snapshot.items():
+            if task["target_star"] not in (None, star.star_id) or star.star_id in excluded:
+                continue
+            # A small backlog can wait for warm slots. For a larger backlog
+            # expand capacity one switch at a time for each requested model.
+            if self.compatible(task, info, kind):
+                warm_slots += info.get("slots_total", 0)
+                continue
+            activation = info.get("activation", {})
+            target = self.profile(task, info, kind)
+            if not target:
+                continue
+            if (activation.get("status") == "loading"
+                    and target == (activation.get("service"), activation.get("model"))):
+                return
+            if (free.get(star) == info.get("slots_total", 0) and free.get(star)
+                    and time.monotonic() >= self.switch_backoff.get((star, *target), 0)):
+                choices.append((star, target))
+        if demand <= warm_slots:
+            return
+        for star, (service, model) in sorted(choices, key=lambda pair: self.rank(pair[0], free[pair[0]])):
+            payload = {"service": service, "model": model}
+            try:
+                code, _ = self.probe.request(star, "POST", "/v1/activate", json.dumps(payload))
+            except NETWORK_ERRORS:
+                code = 0
+            free[star] = 0
+            if code in (200, 202):
+                self.snapshot = {**self.snapshot, star: {**self.snapshot[star], "state": "switching",
+                                 "status": "unavailable", "activation": {**payload, "status": "loading"}}}
+                self.refresh_slots = True
+                return
+            self.switch_backoff[star, service, model] = time.monotonic() + (5 if code == 409 else 30)
+
+    def run(self) -> None:
+        last_probe = -10.0
+        cleanup = 0.0
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            while not self.stop.is_set():
+                self.wake.clear()
+                try:
+                    stars = load_registry(self.registry)
+                    now = time.monotonic()
+                    if now >= cleanup:
+                        with self.changed, self.db:
+                            self.db.execute("DELETE FROM tasks WHERE datetime_end<?",
+                                            ((datetime.now(UTC) - timedelta(days=30)).isoformat(),))
+                        cleanup = now + 3600
+                    self.poll(stars, pool)
+                    with self.changed, self.db:
+                        expired = self.db.execute("""UPDATE tasks SET status='expired', datetime_end=?
+                            WHERE status='queued' AND created_at<?""",
+                            (utc_now(), (datetime.now(UTC) - timedelta(seconds=self.queue_timeout)).isoformat()))
+                        if expired.rowcount:
+                            self.changed.notify_all()
+                        waiting = self.db.execute("SELECT 1 FROM tasks WHERE status='queued' LIMIT 1").fetchone()
+                    # A burst of submissions shares one capacity snapshot. Workers still
+                    # enforce their slots atomically when accepting individual jobs.
+                    interval = 1 if waiting else 10
+                    if self.probe and (self.refresh_slots or now - last_probe >= interval
+                                       or tuple(self.snapshot) != tuple(stars.values())):
+                        self.snapshot = dict(zip(stars.values(), pool.map(self.probe, stars.values()), strict=True))
+                        last_probe = time.monotonic()
+                        self.refresh_slots = False
+                    if waiting and self.probe:
+                        self.schedule()
+                except Exception:
+                    LOG.exception("Scheduler cycle failed")
+                self.wake.wait(min(1.0, self.interval))
+
+    def schedule(self) -> None:
+        self.switch_backoff = {key: t for key, t in self.switch_backoff.items() if t > time.monotonic()}
+        with self.changed:
+            reserved_slots = dict(self.db.execute("""SELECT star_id,count(*) FROM assignments
+                WHERE state IN ('active','pending') GROUP BY star_id"""))
+            free = {}
+            for star, info in self.snapshot.items():
+                if (info.get("state") in ("switching", "busy")
+                        or any(engine.get("busy") for engine in info.get("services", []))):
+                    continue
+                busy = max(info.get("slots_busy", 0), reserved_slots.get(star.star_id, 0))
+                if info.get("slots_total", 0) > busy:
+                    free[star] = info["slots_total"] - busy
+            if not free:
+                return
+            waiting = self.db.execute("""SELECT uuid,service,model,type,target_star FROM tasks
+                WHERE status='queued' AND NOT EXISTS (SELECT 1 FROM assignments
+                WHERE task_id=tasks.uuid AND state='pending') ORDER BY priority DESC,created_at,rowid""").fetchall()
+        demand = Counter((row["service"], row["model"], row["type"], row["target_star"]) for row in waiting)
+        for row in waiting:
+            if self.stop.is_set() or not any(free.values()):
+                break
+            group = row["service"], row["model"], row["type"], row["target_star"]
+            remaining = demand[group]
+            demand[group] -= 1
+            excluded: set[str] = set()
+            for star in sorted(free, key=lambda node: self.rank(node, free[node])):
+                if not free[star] or row["target_star"] not in (None, star.star_id):
+                    continue
+                info = self.snapshot[star]
+                if not self.compatible(row, info, row["type"]):
+                    continue
+                task_id = row["uuid"]
+                with self.changed, self.db:
+                    task = self.db.execute("SELECT * FROM tasks WHERE uuid=? AND status='queued'",
+                                           (task_id,)).fetchone()
+                    if not task:
+                        break
+                    # Persist the destination before sending. Replay the same UUID after a lost ACK.
+                    reserved = self.db.execute("""INSERT OR IGNORE INTO assignments
+                        (task_id, star_id, service, state, updated_at) VALUES (?,?,?,'pending',?)""",
+                        (task_id, star.star_id, info["service"], utc_now()))
+                    if not reserved.rowcount:
+                        excluded.add(star.star_id)
+                        continue
+                    self.db.execute("UPDATE tasks SET star_id=?,job_id=NULL WHERE uuid=?", (star.star_id, task_id))
+                if self.dispatch(star, task, info["service"]):
+                    free[star] -= 1
+                    break
+                free[star] = 0
+            else:
+                self.prepare(row, free, excluded, remaining)
+
+    def dispatch(self, star: Star, task: sqlite3.Row, service: str) -> bool:
+        assert self.probe
+        task_id = task["uuid"]
+        payload = {"task_id": task_id, "uuid": task_id, "type": task["type"], "service": service,
+                   "model": task["model"], "params": json.loads(task["params"]), "timeout_s": task["timeout_s"]}
+        if task["messages"]:
+            payload["messages"] = json.loads(task["messages"])
+        else:
+            payload["prompt"] = task["prompt"]
+        job_id = None
+        # A dropped response can hide a committed job. Retry on that Star first.
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        for _ in range(2):
+            try:
+                status, reply = self.probe.request(star, "POST", "/v1/jobs", body)
+                if status == 202 and reply.get("task_id", task_id) == task_id:
+                    value = reply.get("job_id")
+                    if isinstance(value, str) and str(UUID(value)) == value:
+                        job_id = value
+                break
+            except NETWORK_ERRORS:
+                status = 0
+        with self.changed, self.db:
+            if job_id is None:
+                # Avoid retrying a saturated or unreachable Star for every queued prompt.
+                self.snapshot = {**self.snapshot, star: {"status": "unavailable"}}
+                self.db.execute("DELETE FROM assignments WHERE task_id=? AND star_id=?", (task_id, star.star_id))
+                self.db.execute("UPDATE tasks SET star_id=NULL WHERE uuid=? AND status='queued'", (task_id,))
+                if status in (400, 413):
+                    self.finish(task_id, "failed", "invalid_job")
+                return False
+            accepted = self.db.execute("""UPDATE tasks SET status='dispatched',attempts=attempts+1,
+                dispatched_at=?, job_id=?, error=NULL WHERE uuid=? AND status='queued'""",
+                (utc_now(), job_id, task_id))
+            self.db.execute("""UPDATE assignments SET job_id=?,state=?,updated_at=?
+                WHERE task_id=? AND star_id=?""", (job_id, "active" if accepted.rowcount else "cancel",
+                                                 utc_now(), task_id, star.star_id))
+        LOG.info("task_id=%s star_id=%s job_id=%s", task_id, star.star_id, job_id)
+        return True
+
+    def poll(self, stars: dict[str, Star], pool: ThreadPoolExecutor) -> None:
+        if not self.probe:
+            return
+        with self.changed:
+            rows = self.db.execute("""SELECT a.*, t.dispatched_at,t.timeout_s,t.status FROM assignments a
+                JOIN tasks t ON t.uuid=a.task_id WHERE a.state IN ('active','pending','cancel')""").fetchall()
+        now = time.monotonic()
+        due = []
+        current = set()
+        for row in rows:
+            task_id, job_id = row["task_id"], row["job_id"]
+            star = stars.get(row["star_id"])
+            if row["state"] == "pending":
+                with self.changed, self.db:
+                    task = self.db.execute("SELECT * FROM tasks WHERE uuid=?", (task_id,)).fetchone()
+                    if not star or not task or task["status"] != "queued":
+                        self.db.execute("DELETE FROM assignments WHERE task_id=? AND star_id=?", (task_id, row["star_id"]))
+                        continue
+                self.dispatch(star, task, row["service"])
+                continue
+            overdue = row["state"] == "active" and self.timed_out(row)
+            current.add(job_id)
+            poll_key = (job_id, row["state"])
+            if not overdue and now - self.last_poll.get(poll_key, -self.interval) < self.interval:
+                continue
+            self.last_poll[poll_key] = now
+            due.append(row)
+        self.last_poll = {k: v for k, v in self.last_poll.items() if k[0] in current}
+        futures = [pool.submit(self.read_job, stars.get(row["star_id"]), row) for row in due]
+        for row, future in zip(due, futures, strict=True):
+            status, reply = future.result()
+            with self.changed, self.db:
+                self.reconcile(row, status, reply, stars)
+
+    @staticmethod
+    def timed_out(row: sqlite3.Row) -> bool:
+        elapsed = datetime.now(UTC) - datetime.fromisoformat(row["dispatched_at"])
+        return elapsed.total_seconds() >= row["timeout_s"]
+
+    def read_job(self, star: Star | None, row: sqlite3.Row) -> tuple[int, dict]:
+        assert self.probe
+        if not star:
+            return 404, {}
+        method = "DELETE" if row["state"] == "cancel" else "GET"
+        try:
+            return self.probe.request(star, method, "/v1/jobs/" + row["job_id"])
+        except NETWORK_ERRORS:
+            return 0, {}
+
+    def reconcile(self, row: sqlite3.Row, status: int, reply: dict, stars: dict[str, Star]) -> None:
+        task_id, job_id = row["task_id"], row["job_id"]
+        if row["state"] == "cancel":
+            if status in (200, 404):
+                self.refresh_slots = True
+                self.db.execute("UPDATE assignments SET state='closed' WHERE task_id=? AND job_id=?", (task_id, job_id))
+            return
+        task = self.db.execute("""SELECT * FROM tasks WHERE uuid=? AND job_id=? AND datetime_end IS NULL""",
+                               (task_id, job_id)).fetchone()
+        if not task:
+            return
+        valid = status == 200 and reply.get("task_id") == task_id and reply.get("job_id") == job_id
+        state = reply.get("status")
+        if self.timed_out(row) and not (valid and state in ("completed", "failed", "cancelled")):
+            self.finish(task_id, "failed", "timeout")
+            self.wake.set()
+            return
+        if not valid or state not in ("accepted", "running", "completed", "failed", "cancelled"):
+            lost = (datetime.now(UTC) - datetime.fromisoformat(row["updated_at"])).total_seconds()
+            if status != 404 and lost < self.offline_after:
+                return
+            error = "star_unreachable"
+        else:
+            if state != "accepted":
+                started = reply.get("started_at")
+                if not isinstance(started, str):
+                    started = row["dispatched_at"]
+                self.db.execute("UPDATE tasks SET datetime_start=coalesce(datetime_start,?) WHERE uuid=?",
+                                (started, task_id))
+            if state in ("accepted", "running"):
+                if state == "running":
+                    self.db.execute("UPDATE tasks SET status='running' WHERE uuid=?", (task_id,))
+                self.db.execute("UPDATE assignments SET updated_at=? WHERE task_id=? AND job_id=?",
+                                (utc_now(), task_id, job_id))
+                return
+            self.db.execute("UPDATE assignments SET state='closed' WHERE task_id=? AND job_id=?", (task_id, job_id))
+            self.refresh_slots = True
+            if state == "completed":
+                output = reply.get("output")
+                if isinstance(output, dict) and isinstance(output.get("text"), str):
+                    output["served_by"] = {"star_id": row["star_id"], "service": row["service"],
+                                           "model": reply.get("model", task["model"])}
+                    self.finish(task_id, "completed", output=json.dumps(output))
+                else:
+                    self.finish(task_id, "failed", "invalid_job_result")
+                return
+            if state == "cancelled":
+                self.finish(task_id, "cancelled")
+                return
+            detail = reply.get("error")
+            code = detail.get("code") if isinstance(detail, dict) else None
+            error = code if isinstance(code, str) else "job_failed"
+        used = {r[0] for r in self.db.execute("SELECT star_id FROM assignments WHERE task_id=?", (task_id,))}
+        if (error in {"star_unreachable", "star_restarted", "backend_unavailable"}
+                and task["attempts"] < self.max_attempts and not task["target_star"] and stars.keys() - used):
+            self.db.execute("UPDATE assignments SET state='cancel' WHERE task_id=? AND state='active'", (task_id,))
+            self.db.execute("UPDATE tasks SET status='queued',error=? WHERE uuid=?", (error, task_id))
+        else:
+            self.finish(task_id, "failed", error)
+
 
 
 class PolarisServer(ThreadingHTTPServer):
@@ -333,6 +1074,8 @@ class PolarisServer(ThreadingHTTPServer):
         self, address: tuple[str, int], registry: Path, admin_token: str,
         probe: NodeProbe | None, tls: ssl.SSLContext | None,
         authority: CertificateAuthority | None, star_token: str | None,
+        *, poll_interval: float = 5, queue_timeout: int = 3600, max_queue: int = 10000,
+        max_attempts: int = 3, offline_after: float = 30, rate_limit: int = 60,
     ) -> None:
         self.registry = registry
         self.authorization = f"Bearer {admin_token}".encode("ascii")
@@ -343,13 +1086,21 @@ class PolarisServer(ThreadingHTTPServer):
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(address, PolarisHandler)
+        self.tasks = TaskQueue(registry, probe, poll_interval, queue_timeout, max_queue, max_attempts,
+                               offline_after, rate_limit)
+
+    def server_close(self) -> None:
+        super().server_close()
+        if hasattr(self, "tasks"):
+            self.tasks.close()
 
     def get_request(self) -> tuple[socket.socket, ClientAddress]:
         connection, address = super().get_request()
         connection.settimeout(30)
         return connection, address
 
-    def process_request_thread(self, request: socket.socket, client_address: ClientAddress) -> None:
+    def process_request_thread(self, request: socket.socket | tuple[bytes, socket.socket], client_address: ClientAddress) -> None:
+        assert isinstance(request, socket.socket)
         if self.tls is not None:
             try:
                 request = self.tls.wrap_socket(request, server_side=True)
@@ -377,38 +1128,175 @@ class PolarisHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self) -> None:
-        path, _, query = self.path.partition("?")
-        if path == "/v1/health":
-            self.send_json(200, {"status": "ok"})
-            return
-        if path != "/v1/stars":
-            self.send_json(404, {"error": "route_not_found"})
-            return
+    def read_json(self) -> dict:
+        lengths = self.headers.get_all("Content-Length", [])
+        if "Transfer-Encoding" in self.headers or len(lengths) != 1 or not lengths[0].isdecimal():
+            raise ApiError(400, "invalid_request_length")
+        length = int(lengths[0])
+        if length > 1_000_000:
+            raise ApiError(413, "payload_too_large")
+        body = self.rfile.read(length)
+        data = json.loads(body.decode("utf-8"))
+        if len(body) != length or not isinstance(data, dict):
+            raise ApiError(400, "invalid_request")
+        json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
+        return data
+
+    def identity(self, *, admin_only: bool) -> str:
         credentials = self.headers.get_all("Authorization", [])
-        if len(credentials) != 1 or not hmac.compare_digest(
-            credentials[0].encode("latin-1"), self.server.authorization
-        ):
-            self.send_json(401, {"error": "authorization_required"})
-            return
+        if len(credentials) != 1:
+            raise ApiError(401, "authorization_required")
+        if hmac.compare_digest(credentials[0].encode("latin-1"), self.server.authorization):
+            if admin_only or self.command == "GET":
+                return "admin"
+            raise ApiError(401, "client_key_required")
+        user = self.server.tasks.authenticate(credentials[0])
+        if admin_only and user["role"] != "admin":
+            raise ApiError(403, "admin_required")
+        if user["role"] == "admin" and self.command == "GET":
+            return "admin"
+        return user["client_id"]
+
+    def api_request(self) -> None:
+        tasks = self.server.tasks
+        path, _, search = self.path.partition("?")
+        query = {k: v[0] for k, v in parse_qs(search).items()}
+        try:
+            prompts = path == "/v1/prompts" or path.startswith("/v1/prompts/")
+            client = self.identity(admin_only=not prompts)
+            if not prompts:
+                code, result = self.admin_request(path, query)
+                self.send_json(code, result, no_store=True)
+                return
+            if path == "/v1/prompts" and self.command == "POST":
+                self.send_json(202, tasks.submit(client, self.read_json()), no_store=True)
+                return
+            if path == "/v1/prompts" and self.command == "GET":
+                result = tasks.list_tasks(client, query)
+            elif path.startswith("/v1/prompts/") and self.command in ("GET", "DELETE"):
+                wait = int(query.get("wait", "0"))
+                if not 0 <= wait <= 60:
+                    raise ApiError(400, "invalid_wait")
+                result = tasks.detail(client, path.removeprefix("/v1/prompts/"), wait,
+                                      query.get("include_raw") != "false", self.command == "DELETE",
+                                      query.get("purge") == "true")
+                if wait and self.identity(admin_only=False) != client:
+                    raise ApiError(403, "access_changed")
+            else:
+                raise ApiError(404, "route_not_found")
+            self.send_json(200, result, no_store=True)
+        except ApiError as exc:
+            self.send_json(exc.status, {"error": exc.code})
+        except (ValueError, OverflowError, RecursionError):
+            self.send_json(400, {"error": "invalid_request"})
+        except TimeoutError:
+            self.send_json(408, {"error": "request_timeout"})
+        except (sqlite3.Error, OSError):
+            self.send_json(503, {"error": "storage_unavailable"})
+
+    def admin_request(self, path: str, query: dict[str, str]) -> tuple[int, dict]:
+        if path == "/v1/stars" and self.command == "GET":
+            return 200, self.star_registry(query.get("probe") == "true")
+        if self.command == "POST" and path.startswith("/v1/stars/") and path.endswith("/activate"):
+            target = self.read_json()
+            if set(target) != {"service", "model"} or not all(isinstance(v, str) and v for v in target.values()):
+                raise ApiError(400, "expected_service_and_model")
+            self.identity(admin_only=True)
+            star_id = path.removeprefix("/v1/stars/").removesuffix("/activate")
+            node = load_registry(self.server.registry).get(star_id)
+            if node is None:
+                raise ApiError(404, "star_not_found")
+            probe = self.server.probe
+            if probe is None:
+                raise ApiError(503, "star_token_not_configured")
+            try:
+                code, reply = probe.request(node, "POST", "/v1/activate", json.dumps(target))
+            except NETWORK_ERRORS:
+                raise ApiError(502, "star_unreachable") from None
+            self.server.tasks.refresh_slots = True
+            self.server.tasks.wake.set()
+            return code, reply
+        if path.startswith("/v1/stars/") and self.command in ("PUT", "DELETE"):
+            star_id = path.removeprefix("/v1/stars/")
+            if not STAR_ID.fullmatch(star_id):
+                raise ApiError(400, "invalid_star_id")
+            star = None
+            if self.command == "PUT":
+                data = self.read_json()
+                try:
+                    star = Star(star_id=star_id, **data)
+                except (TypeError, ValueError):
+                    raise ApiError(400, "invalid_star_configuration") from None
+                self.identity(admin_only=True)
+            try:
+                update_registry(self.server.registry, star_id, star)
+            except UnknownStar:
+                raise ApiError(404, "star_not_found") from None
+            except ValueError:
+                raise ApiError(500, "invalid_registry") from None
+            self.server.tasks.wake.set()
+            return 200, asdict(star) if star else {"star_id": star_id, "status": "deleted"}
+        if path == "/v1/stats" and self.command == "GET":
+            # Use a separate WAL reader so reports do not block dispatch and polling.
+            with closing(sqlite3.connect(self.server.registry.with_name("polaris.db"))) as db:
+                db.row_factory = sqlite3.Row
+                return 200, statistics(db, query.get("since"), query.get("until"))
+        if path != "/v1/users" and not path.startswith("/v1/users/"):
+            raise ApiError(404, "route_not_found")
+        data = self.read_json() if self.command in ("POST", "PATCH") else {}
+        tasks = self.server.tasks
+        with tasks.changed:
+            self.identity(admin_only=True)
+            if path == "/v1/users":
+                if self.command == "GET":
+                    return 200, users(tasks.db)
+                if self.command == "POST":
+                    return 201, save_user(tasks.db, data)
+            else:
+                client_id = path.removeprefix("/v1/users/")
+                if self.command == "GET":
+                    return 200, get_user(tasks.db, client_id)
+                if self.command == "PATCH":
+                    return 200, save_user(tasks.db, data, client_id)
+                if self.command == "DELETE":
+                    return 200, delete_user(tasks.db, client_id)
+        raise ApiError(404, "route_not_found")
+
+    def star_registry(self, include_probe: bool) -> dict:
         try:
             stars = list(load_registry(self.server.registry).values())
         except (OSError, ValueError, RecursionError):
-            self.send_json(500, {"error": "invalid_registry"})
-            return
-
+            raise ApiError(500, "invalid_registry") from None
         nodes = [asdict(star) for star in stars]
-        if stars and parse_qs(query).get("probe") == ["true"]:
+        if stars and include_probe:
             probe = self.server.probe
             if probe is None:
-                self.send_json(503, {"error": "star_token_not_configured"})
-                return
+                raise ApiError(503, "star_token_not_configured")
             with ThreadPoolExecutor(max_workers=min(8, len(stars))) as executor:
                 for node, status in zip(nodes, executor.map(probe, stars), strict=True):
                     node["probe"] = status
-        self.send_json(200, {"stars": nodes})
+        return {"stars": nodes}
+
+    def do_DELETE(self) -> None:
+        self.api_request()
+
+    def do_PATCH(self) -> None:
+        self.api_request()
+
+    def do_PUT(self) -> None:
+        self.api_request()
+
+    def do_GET(self) -> None:
+        if self.path.partition("?")[0] == "/v1/health":
+            self.send_json(200, {"status": "ok"})
+            return
+        self.api_request()
 
     def do_POST(self) -> None:
+        path = self.path.partition("?")[0]
+        if path in ("/v1/prompts", "/v1/users") or (path.startswith("/v1/stars/") and path.endswith("/activate")):
+            self.api_request()
+            return
         authority = self.server.authority
         if self.path != "/v1/stars/enroll" or authority is None:
             self.send_json(404, {"error": "route_not_found"})
@@ -479,7 +1367,14 @@ def start_server(args: argparse.Namespace, registry: Path) -> None:
     if star_token is not None:
         probe = NodeProbe(star_token, args.probe_timeout, ssl.create_default_context(cafile=args.ca_bundle))
     load_registry(registry)
-    with PolarisServer((args.host, args.port), registry, admin_token, probe, tls, authority, star_token) as server:
+    if not (0.01 <= args.poll_interval <= 3600 and 0.01 <= args.offline_after <= 86400
+            and 1 <= args.queue_timeout <= 31536000 and min(args.max_queue_size, args.max_attempts, args.rate_limit) >= 1):
+        raise ValueError("invalid scheduler intervals or limits")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    with PolarisServer((args.host, args.port), registry, admin_token, probe, tls, authority, star_token,
+                       poll_interval=args.poll_interval, queue_timeout=args.queue_timeout,
+                       max_queue=args.max_queue_size, max_attempts=args.max_attempts,
+                       offline_after=args.offline_after, rate_limit=args.rate_limit) as server:
         print(f"Polaris listening on {args.host}:{args.port}", flush=True)
         try:
             server.serve_forever()
@@ -487,8 +1382,33 @@ def start_server(args: argparse.Namespace, registry: Path) -> None:
             pass
 
 
+def user_command(db: sqlite3.Connection, args: argparse.Namespace) -> dict:
+    if args.command == "stats":
+        return statistics(db, args.since, args.until)
+    if args.action == "list":
+        if args.command == "keys":
+            return {"clients": [dict(row) for row in db.execute("SELECT client_id,name FROM clients ORDER BY name")]}
+        return users(db)
+    if args.action in ("delete", "revoke"):
+        return delete_user(db, args.client_id)
+    if args.action == "show":
+        return get_user(db, args.client_id)
+    changes = {key: vars(args)[key] for key in USER_FIELDS if key in vars(args)}
+    for field in ("valid_from", "valid_until"):
+        if changes.get(field) == "none":
+            changes[field] = None
+    if "request_limit" in changes:
+        limit = changes["request_limit"]
+        changes["request_limit"] = None if limit == "unlimited" else int(limit)
+    result = save_user(db, changes, getattr(args, "client_id", None))
+    if args.command == "keys":
+        return {"client_id": result["client_id"], "api_key": result["api_key"]}
+    return result
+
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Polaris, the Star node registry")
+    parser = argparse.ArgumentParser(description="Manage Polaris, Star nodes, users and prompt statistics")
     parser.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY, help="Path to stars.json")
     commands = parser.add_subparsers(dest="command", required=True)
     serve = commands.add_parser("serve", help="Start the Polaris API")
@@ -499,6 +1419,38 @@ def main() -> None:
     serve.add_argument("--ca-bundle", help="PEM CA bundle for verifying Star certificates")
     serve.add_argument("--probe-timeout", type=int, default=3, help="I/O timeout per Star in seconds")
     serve.add_argument("--enroll", action="store_true", help="Enable one-time Star enrollment over HTTPS")
+    serve.add_argument("--poll-interval", type=float, default=5, help="Seconds between job status requests")
+    serve.add_argument("--offline-after", type=float, default=30, help="Seconds before retrying lost jobs")
+    serve.add_argument("--queue-timeout", type=int, default=3600, help="Maximum queue age in seconds")
+    serve.add_argument("--max-queue-size", type=int, default=10000)
+    serve.add_argument("--max-attempts", type=int, default=3)
+    serve.add_argument("--rate-limit", type=int, default=60, help="Prompt submissions per client per minute")
+
+    accounts = commands.add_parser("users", help="Manage users, roles and access limits")
+    actions = accounts.add_subparsers(dest="action", required=True)
+    actions.add_parser("list", help="List users and quotas")
+    for action in ("create", "update", "show", "delete"):
+        command = actions.add_parser(action, argument_default=argparse.SUPPRESS)
+        if action != "create":
+            command.add_argument("client_id", help="UUID from users list")
+        if action in ("create", "update"):
+            command.add_argument("--name", required=action == "create")
+            command.add_argument("--role", choices=("user", "admin"), help="Default: user")
+            command.add_argument("--valid-from", help="Inclusive ISO 8601 timestamp with timezone, or none")
+            command.add_argument("--valid-until", help="Exclusive ISO 8601 timestamp with timezone, or none")
+            command.add_argument("--requests", dest="request_limit", help="Total accepted prompts, or unlimited")
+
+    stats = commands.add_parser("stats", help="Summarize retained tasks by user, Star and type")
+    stats.add_argument("--since", help="Inclusive creation timestamp with timezone")
+    stats.add_argument("--until", help="Exclusive creation timestamp with timezone")
+
+    keys = commands.add_parser("keys", help="Manage client API keys")
+    key_actions = keys.add_subparsers(dest="action", required=True)
+    key_actions.add_parser("list", help="List client names and IDs without secrets")
+    create = key_actions.add_parser("create", help="Print a new client key once")
+    create.add_argument("--name", required=True)
+    revoke = key_actions.add_parser("revoke", help="Revoke a client key by ID")
+    revoke.add_argument("client_id")
 
     tls = commands.add_parser("tls", help="Set up the Polaris certificate authority and HTTPS certificate")
     tls.add_argument("--ip", action="append", required=True, help="IP address to include in the Polaris certificate (repeatable)")
@@ -521,6 +1473,13 @@ def main() -> None:
         registry = args.registry.resolve()
         if args.command == "serve":
             start_server(args, registry)
+        elif args.command in ("users", "keys", "stats"):
+            with closing(open_database(registry.with_name("polaris.db"))) as db:
+                result = user_command(db, args)
+            if args.command == "keys" and args.action == "revoke":
+                print("Client key revoked")
+            else:
+                print(json.dumps(result, indent=2 if args.command != "keys" else None))
         elif args.command == "tls":
             CertificateAuthority(DEFAULT_REGISTRY.parent).setup_polaris(*args.ip)
         elif args.action == "enroll":
@@ -535,7 +1494,7 @@ def main() -> None:
         else:
             update_registry(registry, args.star_id, None)
             print(f"Removed node {args.star_id} from {registry}")
-    except (OSError, ValueError, RecursionError) as exc:
+    except (ApiError, OSError, ValueError, RecursionError, sqlite3.Error) as exc:
         parser.exit(1, f"Polaris: {exc}\n")
 
 

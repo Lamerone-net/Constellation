@@ -16,7 +16,7 @@ Constellation distributes local inference requests across different types of mac
 - Use `src/polaris/stars.json` as the Star address registry. The file contains the node ID, IP address, port, and HTTP or HTTPS scheme. Read credentials from the environment. Check availability through `GET /v1/status` on the Star.
 - Follow the routes, fields, HTTP codes, and states in the specification. If a contract needs to change, propose it in the `CONSTELLATION.md` changelog. Keep code, documentation, and tests aligned when the contract changes. For choices the specification leaves open, take the simplest option and record it in a short ADR.
 - Verify DS4 and Unsloth APIs against official documentation and the installed version, when available. Keep the integrations in `star.py`. The job management API calls for a `mock` adapter with a configurable delay.
-- Each node runs either DS4 or Unsloth to stay within its RAM budget. Star selects the ready backend and forwards native `/v1/...` routes. `GET /v1/status` reports the service and models to use for routing.
+- Each node runs one engine at a time. Star discovers DS4, Unsloth, Ollama and ComfyUI. Resolve switches from local profiles only. Check `GET /v1/status` for current activity, per-model capabilities, resources and confirmed readiness before dispatch.
 - Once M0 tooling is set up, run `ruff check .`, `mypy src`, and `pytest` in the project environment. For distributed flows, run integration tests with Polaris and multiple Stars configured with `mock`. Check network failures, races, and restart recovery when changing scheduling, persistence, or cancellation.
 
 ## Invariants
