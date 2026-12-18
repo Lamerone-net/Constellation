@@ -1,5 +1,6 @@
 """Exercise the isolated HA rehearsal on an ephemeral GitHub Actions runner."""
 
+import json
 import os
 import subprocess
 import sys
@@ -32,6 +33,23 @@ def find_primary(ports, count):
     raise RuntimeError("no healthy synchronous PostgreSQL primary")
 
 
+def wait_for_voters(leader):
+    # PostgreSQL starts streaming before Patroni publishes the eligible voters in the DCS.
+    deadline = time.monotonic() + 75
+    voters = {"pg1", "pg2", "pg3"} - {leader}
+    state = {}
+    while time.monotonic() < deadline:
+        raw = subprocess.check_output(["docker", "compose", "exec", "-T", "e1", "/usr/local/bin/etcdctl",
+                                       "get", "/service/constellation/sync", "--print-value-only"], text=True)
+        state = json.loads(raw.strip() or "{}")
+        synchronous = set((state.get("sync_standby") or "").split(","))
+        if state.get("leader") == leader and synchronous == voters and state.get("quorum") == 1:
+            print("Election voters verified", state, flush=True)
+            return
+        time.sleep(2)
+    raise RuntimeError(f"Patroni voting set not ready: {state}")
+
+
 def check():
     if os.getenv("GITHUB_ACTIONS") != "true":
         raise RuntimeError("run this disruptive test on an ephemeral Actions runner only")
@@ -46,6 +64,7 @@ def check():
         fid = polaris.register_member(root, dsn, "https://first.example", name="rehearsal")
         before = polaris.federation_command(root, SimpleNamespace(action="sync"))
         print("Synchronous replication verified", flush=True)
+        wait_for_voters(service)
         subprocess.run(["docker", "compose", "stop", service], check=True)
         replacement = find_primary([p for p in ports if p != primary], 1)
         assert replacement != primary
