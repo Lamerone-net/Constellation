@@ -6,7 +6,7 @@ Constellation gives clients one REST API for running inference across local mach
 
 **Polaris** keeps the queue in SQLite and assigns work based on model readiness, free slots and machine load. Each **Star** runs on a compute node, reports its capabilities and executes jobs. Both programs ship as single Python files and use only the **Python 3.11+ standard library**.
 
-[Install on Linux](#install-on-linux) · [Send a prompt](#send-a-prompt-through-polaris) · [Configure engine switching](#configure-engine-switching) · [Manage users and statistics](#manage-users-and-statistics)
+[Install on Linux](#install-on-linux) · [Star setup](#set-up-a-star) · [Diagnostics](#diagnose-an-installation-or-job) · [Send a prompt](#send-a-prompt-through-polaris) · [Configure engine switching](#configure-engine-switching) · [Manage users and statistics](#manage-users-and-statistics)
 
 ## How it works
 
@@ -34,7 +34,7 @@ Automatic switching uses optional local systemd profiles. ComfyUI loads weights 
 
 ## Install on Linux
 
-Install Polaris first. You need Python 3.11+, `wget`, OpenSSL for managed certificates and systemd for service setup. On each Star, install the inference engine and its models separately.
+Install Polaris first. You need Python 3.11+, `wget`, OpenSSL for managed certificates and systemd for service setup. Use the optional [Star wizard](#set-up-a-star) or keep your current inference services.
 
 **Upgrading an existing installation?** Update the Stars first, then Polaris. Run the same commands and keep the existing service settings.
 
@@ -47,6 +47,88 @@ installer=$(wget -qO- https://raw.githubusercontent.com/Lamerone-net/Constellati
 ```
 
 The installer keeps the executable Python file and all component configuration in `~/constellation`. It creates this directory if needed. Use `--dir /path` to choose another directory, or `--dir .` to install in the current directory. Use `--ref TAG_OR_COMMIT` to select a Python file version. Run the installer again to update the program while preserving the existing configuration and registry.
+
+### Set up a Star
+
+For a new Linux system service, run the installer as root. The optional wizard runs before TLS enrollment. Issue the short-lived enrollment code on Polaris **after** the engine downloads.
+
+```sh
+installer=$(wget -qO- https://raw.githubusercontent.com/Lamerone-net/Constellation/main/install.sh) && sh -c "$installer" constellation-install star --init
+```
+
+On an existing installation, preview the plan first. Applying presets requires Linux, a root-owned installation path, systemd system units and the default local engine ports. Stop affected engines during maintenance. Restart Star when idle to read new profiles. Existing manual services can continue using [manual profiles](#configure-engine-switching).
+
+```sh
+cd ~/constellation
+./star.py --detect
+./star.py --init --dry-run
+./star.py --init
+systemctl restart constellation-star.service
+./star.py --status
+./star.py --doctor
+```
+
+Choose **minimal** for a small text model, **recommended** for a selection based on memory and disk, **custom** to choose individual engines and models, or **manage** to inspect existing profiles. Review the plan before accepting. A preview never downloads models.
+
+```sh
+./star.py --init --select ollama,unsloth,comfy,ds4 --download hybrid --dry-run
+./star.py --init --mode minimal --download preload --dry-run
+./star.py --init --select ollama --model-set text,coding,vision --download on-demand --dry-run
+```
+
+| Engine | Model aliases | Deployment |
+| --- | --- | --- |
+| Ollama | `tiny`, `text`, `large`, `coding`, `vision` | [Docker](https://docs.ollama.com/docker) with a local model store |
+| Unsloth Studio | `studio` | Isolated [Studio CLI](https://unsloth.ai/docs/basics/api) with Qwen3 4B GGUF and tools disabled |
+| DwarfStar4 | `flash` | Native build for [DGX Spark](https://github.com/antirez/ds4/blob/main/docs/DGX_SPARK.md), [Strix Halo](https://github.com/antirez/ds4/blob/main/docs/STRIX_HALO.md) or generic CUDA. Flash Q2 weights use about 81 GiB |
+| ComfyUI | `image`, `video` | Local [ComfyUI](https://github.com/Comfy-Org/ComfyUI) Docker build. SD 1.5 produces PNG files and Wan 2.1 produces short animated WebP files |
+
+**Hybrid** downloads the first model and defers the others. **Preload** downloads every selected model. Both set an initial profile on a new installation. **On-demand** waits for Polaris to select an approved profile. Allow enough queue time for downloads or preload large weights. Review upstream licenses before deploying models.
+
+The wizard reserves 5 GiB of disk and budgets for one active model. Model and image sizes are estimates. Check Docker storage separately if it uses another filesystem. On Strix Halo the [GPU memory mapping limit](https://rocm.docs.amd.com/en/latest/reference/system-optimization/rdna3-5.html) can constrain the selection. Install compatible GPU drivers, CUDA or HIP build tools for DS4 and the NVIDIA Container Toolkit for GPU containers as appropriate. The wizard can install missing Docker and basic build packages via apt. It leaves kernel options and GPU drivers unchanged.
+
+Star saves `hardware.json`, `engines.json`, units, `engines/`, `models/`, `workflows/` and `outputs/` beside the program. Docker keeps images in its own storage. To recover from an interruption, repeat the same command. Star reuses installed engines and resumes partial HTTP transfers when the source supports ranges. It checks SHA-256 for downloaded Hugging Face files. Ollama manages its own downloads.
+
+```sh
+./star.py engines list
+./star.py models available
+./star.py models list
+./star.py engines install ollama
+./star.py engines update ollama
+./star.py models install coding
+./star.py models remove coding
+```
+
+Put global flags such as `--dry-run` or `--yes` before `models` or `engines`. Updates refresh images or rebuild the versions selected by this Star release. Removal deletes the selected preset and its local weights. It leaves engine units, outputs and manual profiles intact.
+
+### Diagnose an installation or job
+
+Run the relevant commands in each installation directory. The log viewers default to the last 80 lines of the current file.
+
+```sh
+./star.py --logs install
+./star.py --logs setup
+./star.py --logs --lines 200
+./polaris.py logs install
+./polaris.py logs --lines 200
+```
+
+| File in `logs/` | When to use it |
+| --- | --- |
+| `star-install.log`, `polaris-install.log` | File installation, TLS enrollment, HTTP status and systemd activation |
+| `star-setup.log` | Hardware plan, engine builds, model transfer progress and setup errors |
+| `polaris.log` | Queue, node availability, assignment, retries and final task state |
+| `star.log` | Engine changes, deferred downloads, HTTP failures, job duration and backend errors |
+
+Logs use UTC and rotate at 5 MiB with four backups per file. Runtime logs follow the database directory. Use the same `--registry` or `--db` option for nondefault locations. Match the task UUID on both hosts and check each assigned job ID.
+
+```sh
+grep -F -- "task_id=$TASK_ID" logs/polaris.log*
+grep -F -- "task_id=$TASK_ID" logs/star.log*
+tail -F logs/star.log
+```
+
+Request bodies, authorization headers, model replies, enrollment codes and raw process output stay out of these files. Third-party logs have their own policies. Review logs before sharing. For service startup issues also inspect `systemctl status constellation-star.service` or the relevant engine unit.
 
 ### Enroll Stars with the shared CA
 
@@ -79,7 +161,7 @@ In a terminal, the installer prompts for a listen address, port, and component s
 
 The Polaris installer generates `POLARIS_TOKEN` and `POLARIS_ADMIN_TOKEN` in `~/constellation/polaris.env` if they are missing. For a Star that skips enrollment, copy only `POLARIS_TOKEN` into `star.env` or enter it at the installer prompt. If both components share their installation directory, Star can read it from `polaris.env`. An existing token is kept on reinstall unless you enroll the Star with Polaris, which installs that server's shared token. Credential files use permissions `0600`.
 
-For existing Stars with self-signed certificates, provide their public certificates in the additional CA bundle when configuring Polaris. The installer combines that bundle with the managed CA. Set `UNSLOTH_API_KEY` on each Star that uses Unsloth Studio.
+For existing Stars with self-signed certificates, provide their public certificates in the additional CA bundle when configuring Polaris. The installer combines that bundle with the managed CA. Set `UNSLOTH_API_KEY` for manually managed Studio services. The Studio preset reads its own local CLI key.
 
 The installer writes `constellation-star.service` or `constellation-polaris.service` in the installation directory. As root, it links the file from `/etc/systemd/system` and enables it at boot. As a regular user, it links it from the systemd user unit directory. Use `--service-scope user` to explicitly choose the user manager or `--service-scope system` as root. `--no-service` installs the program only. `--service` runs setup without a terminal and uses the defaults on end of input.
 

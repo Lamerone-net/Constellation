@@ -132,6 +132,9 @@ class EnrollmentTest(unittest.TestCase):
         self.assertEqual(1, result.returncode)
         self.assertIn(f"Could not connect to Polaris at 127.0.0.1:{port}", result.stderr)
         self.assertNotIn("One-time code", result.stderr)
+        log = (path / "unreachable/logs/star-install.log").read_text()
+        self.assertIn("error=ConnectionRefusedError", log)
+        self.assertIn("result=exit_1", log)
 
     def install_star(self, path: Path, ca: Path, port: int, code: str, mode: str) -> None:
         fake_bin = path / f"{mode}-bin"
@@ -173,6 +176,10 @@ class EnrollmentTest(unittest.TestCase):
         self.assertLess(output.stderr.index("Checking the HTTPS connection"), output.stderr.index("One-time code"))
         self.assertIn("Requesting the Star certificate", output.stderr)
         self.assertNotIn(code, output.stderr + output.stdout)
+        log = (install / "logs/star-install.log").read_text()
+        self.assertIn("phase=polaris_response method=POST http=200", log)
+        for value in (code, "test-shared", "test-studio", "BEGIN CERTIFICATE"):
+            self.assertNotIn(value, log)
         self.assertEqual(ca.read_bytes(), (install / "cert.crt").read_bytes())
         self.assertIn('POLARIS_TOKEN="test-shared"', (install / "star.env").read_text())
         if mode != "fresh":

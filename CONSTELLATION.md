@@ -1,7 +1,7 @@
 # Constellation — Project specification
 
 > Reference for developers and AI agents implementing the system.
-> Specification version 0.9 (draft), dated 2026-12-18.
+> Specification version 0.10 (draft), dated 2026-12-18.
 > The deployed queue uses the static registry and polling described in [the architecture](docs/architecture.md). Registration, heartbeats, completion events, node draining and aggregate info remain planned.
 
 ---
@@ -25,7 +25,7 @@ The local inference fleet includes two types of machines.
 - **NVIDIA DGX Spark** (GB10, CUDA)
 - **ASUS with AMD Ryzen AI Max "Strix Halo"** (ROCm / Vulkan)
 
-All machines have **DwarfStar 4 (DS4)** and **Unsloth** installed.
+Each worker advertises its own installed engines and approved model profiles.
 
 Constellation **receives inference requests at a single address and distributes them** across available machines. Clients use one address. Constellation selects the machine for each task and handles queues, failures, and result collection.
 
@@ -621,6 +621,8 @@ The direct Star gateway and the initial Polaris registry use CLI arguments and c
 
 On Linux, `install.sh` keeps the program, configuration, and `.service` file in the selected directory, which defaults to `~/constellation`. It links the file into the system unit path for root or the user unit path for other users. Polaris service setup generates the shared `POLARIS_TOKEN` in `polaris.env` when it is missing. Use that token in every `star.env` for the same Polaris. See the [installation guide](README.md#set-up-a-systemd-service).
 
+The optional [Star wizard](README.md#set-up-a-star) provisions local system services and writes approved profiles to `engines.json`. Deferred downloads are limited to built-in presets selected locally. The activation API and task states remain unchanged. The installer and both programs keep separate rotating [diagnostic logs](README.md#diagnose-an-installation-or-job).
+
 The TOML examples below show the planned configuration for Polaris and the job worker.
 
 Pass the TOML file path with `--config`. Environment variables (`POLARIS_…`, `STAR_…`) can override every value. Load secrets from environment variables or from files outside the repository.
@@ -827,7 +829,7 @@ Confirm these details before using them to guide implementation or deployment.
 - **Token streaming** via SSE at `GET /v1/prompts/{id}/stream`, proxied from Star through Polaris to the client.
 - **OpenAI-compatible endpoint** on Polaris (`/v1/chat/completions`) so existing clients and libraries can use Constellation without changes.
 - **Client callbacks or webhooks** on task completion.
-- **Dynamic model provisioning** for downloading and installing additional model weights.
+- **Extended model provisioning** beyond the built-in Star preset catalog.
 - **Batch API** to submit multiple prompts in one request.
 - **Web monitoring dashboard**.
 - **High availability for Polaris** with shared PostgreSQL.
@@ -878,6 +880,7 @@ with httpx.Client(base_url=POLARIS, headers=HEADERS, verify="ca.crt") as c:
 | Version | Date | Change |
 |---|---|---|
 | 0.9 | 2026-12-18 | Engine and model inventory, Linux load readings, managed profile switching, load-aware scheduling, Ollama and ComfyUI workers. |
+| 0.10 | 2026-12-18 | Optional Star hardware presets, model provisioning and local installation and runtime diagnostics. |
 | 0.8 | 2026-12-18 | User management, roles, time windows, cumulative request limits, admin registry updates and usage statistics. |
 | 0.7 | 2026-12-18 | Persistent queue and jobs, UUID and timestamp aliases, typed requests, automatic first-free routing, polling and individual client keys. |
 | 0.6 | 2026-12-11 | Polaris-managed certificate authority and one-time HTTPS enrollment for Stars. |

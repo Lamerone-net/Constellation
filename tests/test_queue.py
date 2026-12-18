@@ -111,6 +111,21 @@ def fleet(tmp_path):
             cluster.stop(server)
 
 
+def test_correlated_private_logs(fleet, caplog):
+    caplog.set_level("INFO")
+    fleet.node()
+    fleet.central()
+    prompt = "private-prompt-847"
+    path = fleet.submit(prompt)
+    assert fleet.read(path, wait=5)["status"] == "completed"
+    request(fleet.api, "GET", "/v1/stars?secret=private-query", "private-token", expected=401)
+    task_id = path.split("/")[-1]
+    for logger in ("star", "polaris"):
+        assert any(rec.name == logger and task_id in rec.getMessage() and "job_id=" in rec.getMessage()
+                   for rec in caplog.records)
+    assert "private-" not in caplog.text and fleet.client not in caplog.text
+
+
 def test_keys_and_ownership(fleet):
     fleet.node()
     api = fleet.central(rate_limit=1)

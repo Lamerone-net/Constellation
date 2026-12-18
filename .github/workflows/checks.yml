@@ -33,7 +33,7 @@ jobs:
           python -m pip install pytest ruff mypy
           ruff check .
           mypy src
-          python -m pytest -q tests/test_queue.py
+          python -m pytest -q tests/test_queue.py tests/test_setup.py
 
       - name: Check the Polaris registry and Star CLI
         shell: bash
@@ -67,6 +67,10 @@ jobs:
           sh install.sh polaris --from . --dir "$prefix" --no-service
           sh install.sh star --from . --dir "$prefix" --no-service
           "$prefix/star.py" --help
+          "$prefix/star.py" --logs install | grep -q 'result=exit_0'
+          "$prefix/polaris.py" logs install | grep -q 'result=exit_0'
+          test "$(stat -c %a "$prefix/logs/star-install.log")" = 600
+          test "$(stat -c %a "$prefix/logs/polaris-install.log")" = 600
           "$prefix/polaris.py" stars set demo 127.0.0.1 --scheme http
           sh install.sh polaris --from . --dir "$prefix" --no-service
           python -c 'import json, sys; assert json.load(open(sys.argv[1]))["stars"][0]["star_id"] == "demo"' "$prefix/stars.json"

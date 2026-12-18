@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from logging.handlers import RotatingFileHandler
 import hashlib
 import hmac
 import http.client
@@ -687,6 +689,7 @@ class TaskQueue:
                  data.get("service"), data.get("model"), target,
                  json.dumps(data.get("params", {})), json.dumps(data.get("metadata", {})),
                  data.get("priority", 5), data.get("timeout_s", 600), created))
+        LOG.info("task_id=%s status=queued type=%s", task_id, kind)
         self.wake.set()
         return {"uuid": task_id, "task_id": task_id, "status": "queued", "created_at": created}
 
@@ -747,8 +750,14 @@ class TaskQueue:
 
     def finish(self, task_id: str, status: str, error: str | None = None, output: str | None = None) -> None:
         # Caller holds the transaction lock. A late reply cannot overwrite a terminal task.
-        self.db.execute("""UPDATE tasks SET status=?,error=?,output=?,datetime_end=?
+        updated = self.db.execute("""UPDATE tasks SET status=?,error=?,output=?,datetime_end=?
                            WHERE uuid=? AND datetime_end IS NULL""", (status, error, output, utc_now(), task_id))
+        if updated.rowcount:
+            known = {"timeout", "invalid_job", "star_unreachable", "star_restarted", "backend_unavailable",
+                     "backend_rejected", "workflow_failed", "workflow_rejected", "invalid_backend_response",
+                     "invalid_job_result", "result_too_large"}
+            LOG.info("task_id=%s status=%s error=%s", task_id, status,
+                     error if error in known else ("other" if error else "-"))
         self.db.execute("""UPDATE assignments SET state='cancel' WHERE task_id=? AND state='active'""", (task_id,))
         self.changed.notify_all()
 
@@ -822,6 +831,7 @@ class TaskQueue:
             except NETWORK_ERRORS:
                 code = 0
             free[star] = 0
+            LOG.info("event=activation star_id=%s http=%d", star.star_id, code)
             if code in (200, 202):
                 self.snapshot = {**self.snapshot, star: {**self.snapshot[star], "state": "switching",
                                  "status": "unavailable", "activation": {**payload, "status": "loading"}}}
@@ -849,6 +859,7 @@ class TaskQueue:
                             WHERE status='queued' AND created_at<?""",
                             (utc_now(), (datetime.now(UTC) - timedelta(seconds=self.queue_timeout)).isoformat()))
                         if expired.rowcount:
+                            LOG.warning("event=queue_expired count=%d", expired.rowcount)
                             self.changed.notify_all()
                         waiting = self.db.execute("SELECT 1 FROM tasks WHERE status='queued' LIMIT 1").fetchone()
                     # A burst of submissions shares one capacity snapshot. Workers still
@@ -856,13 +867,23 @@ class TaskQueue:
                     interval = 1 if waiting else 10
                     if self.probe and (self.refresh_slots or now - last_probe >= interval
                                        or tuple(self.snapshot) != tuple(stars.values())):
+                        previous = self.snapshot
                         self.snapshot = dict(zip(stars.values(), pool.map(self.probe, stars.values()), strict=True))
+                        for star, info in self.snapshot.items():
+                            if info.get("status") != previous.get(star, {}).get("status"):
+                                reason = info.get("reason")
+                                if reason not in ("tls_error", "timeout", "connection_error", "invalid_status_response",
+                                                  "engine_switching",
+                                                  "no_backend_ready", "multiple_backends_ready"):
+                                    reason = "-"
+                                LOG.info("event=probe star_id=%s status=%s reason=%s http=%s",
+                                         star.star_id, info["status"], reason, info.get("http_status", "-"))
                         last_probe = time.monotonic()
                         self.refresh_slots = False
                     if waiting and self.probe:
                         self.schedule()
-                except Exception:
-                    LOG.exception("Scheduler cycle failed")
+                except Exception as exc:
+                    LOG.error("event=scheduler_failed error=%s", type(exc).__name__)
                 self.wake.wait(min(1.0, self.interval))
 
     def schedule(self) -> None:
@@ -942,6 +963,7 @@ class TaskQueue:
                 status = 0
         with self.changed, self.db:
             if job_id is None:
+                LOG.warning("event=dispatch_failed task_id=%s star_id=%s http=%d", task_id, star.star_id, status)
                 # Avoid retrying a saturated or unreachable Star for every queued prompt.
                 self.snapshot = {**self.snapshot, star: {"status": "unavailable"}}
                 self.db.execute("DELETE FROM assignments WHERE task_id=? AND star_id=?", (task_id, star.star_id))
@@ -1062,6 +1084,7 @@ class TaskQueue:
         used = {r[0] for r in self.db.execute("SELECT star_id FROM assignments WHERE task_id=?", (task_id,))}
         if (error in {"star_unreachable", "star_restarted", "backend_unavailable"}
                 and task["attempts"] < self.max_attempts and not task["target_star"] and stars.keys() - used):
+            LOG.warning("event=retry task_id=%s job_id=%s error=%s", task_id, job_id, error)
             self.db.execute("UPDATE assignments SET state='cancel' WHERE task_id=? AND state='active'", (task_id,))
             self.db.execute("UPDATE tasks SET status='queued',error=? WHERE uuid=?", (error, task_id))
         else:
@@ -1104,7 +1127,8 @@ class PolarisServer(ThreadingHTTPServer):
         if self.tls is not None:
             try:
                 request = self.tls.wrap_socket(request, server_side=True)
-            except OSError:
+            except OSError as exc:
+                LOG.warning("event=tls_handshake_failed error=%s errno=%s", type(exc).__name__, exc.errno)
                 request.close()
                 return
         super().process_request_thread(request, client_address)
@@ -1117,6 +1141,8 @@ class PolarisHandler(BaseHTTPRequestHandler):
         return
 
     def send_json(self, status: int, data: dict[str, object], *, no_store: bool = False) -> None:
+        if status >= 400:
+            LOG.warning("event=http_error status=%d", status)
         body = json.dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -1370,12 +1396,11 @@ def start_server(args: argparse.Namespace, registry: Path) -> None:
     if not (0.01 <= args.poll_interval <= 3600 and 0.01 <= args.offline_after <= 86400
             and 1 <= args.queue_timeout <= 31536000 and min(args.max_queue_size, args.max_attempts, args.rate_limit) >= 1):
         raise ValueError("invalid scheduler intervals or limits")
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     with PolarisServer((args.host, args.port), registry, admin_token, probe, tls, authority, star_token,
                        poll_interval=args.poll_interval, queue_timeout=args.queue_timeout,
                        max_queue=args.max_queue_size, max_attempts=args.max_attempts,
                        offline_after=args.offline_after, rate_limit=args.rate_limit) as server:
-        print(f"Polaris listening on {args.host}:{args.port}", flush=True)
+        LOG.info("event=listening port=%d tls=%s", args.port, bool(tls))
         try:
             server.serve_forever()
         except KeyboardInterrupt:
@@ -1407,10 +1432,41 @@ def user_command(db: sqlite3.Connection, args: argparse.Namespace) -> dict:
 
 
 
+def configure_log(directory: Path, name: str) -> None:
+    """Keep local UTC records private even after rotation."""
+    folder = directory / "logs"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    file = folder / (name + ".log")
+    if folder.is_symlink() or file.is_symlink():
+        raise ValueError("refusing symbolic links for logs")
+    handler = RotatingFileHandler(file, maxBytes=5 * 1024**2, backupCount=4, encoding="utf-8")
+    formatter = logging.Formatter("%(asctime)sZ %(levelname)s pid=%(process)d %(message)s", "%Y-%m-%dT%H:%M:%S")
+    formatter.converter = time.gmtime
+    handler.setFormatter(formatter)
+    LOG.addHandler(handler)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+
+def show_log(directory: Path, name: str, lines: int) -> None:
+    if not 1 <= lines <= 10000:
+        raise ValueError("use between 1 and 10000 lines")
+    file = directory / "logs" / (name + ".log")
+    if file.is_symlink() or file.parent.is_symlink():
+        raise ValueError("refusing symbolic links for logs")
+    if not file.exists():
+        print(f"No log yet at {file}")
+        return
+    with file.open(encoding="utf-8", errors="replace") as stream:
+        print("".join(deque(stream, maxlen=lines)), end="")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Manage Polaris, Star nodes, users and prompt statistics")
     parser.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY, help="Path to stars.json")
     commands = parser.add_subparsers(dest="command", required=True)
+    logs = commands.add_parser("logs", help="Show recent local diagnostic events")
+    logs.add_argument("source", choices=("runtime", "install"), nargs="?", default="runtime")
+    logs.add_argument("--lines", type=int, default=80)
     serve = commands.add_parser("serve", help="Start the Polaris API")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8440)
@@ -1471,7 +1527,11 @@ def main() -> None:
     args = parser.parse_args()
     try:
         registry = args.registry.resolve()
-        if args.command == "serve":
+        if args.command == "logs":
+            show_log(registry.parent, "polaris" if args.source == "runtime" else "polaris-install", args.lines)
+        elif args.command == "serve":
+            os.umask(0o077)
+            configure_log(registry.parent, "polaris")
             start_server(args, registry)
         elif args.command in ("users", "keys", "stats"):
             with closing(open_database(registry.with_name("polaris.db"))) as db:
@@ -1495,6 +1555,8 @@ def main() -> None:
             update_registry(registry, args.star_id, None)
             print(f"Removed node {args.star_id} from {registry}")
     except (ApiError, OSError, ValueError, RecursionError, sqlite3.Error) as exc:
+        if args.command == "serve":
+            LOG.error("event=startup_failed error=%s errno=%s", type(exc).__name__, getattr(exc, "errno", None))
         parser.exit(1, f"Polaris: {exc}\n")
 
 

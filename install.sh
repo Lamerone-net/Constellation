@@ -3,13 +3,14 @@ set -eu
 
 usage() {
     cat <<'EOF'
-Usage: sh install.sh {polaris|star} [--dir DIR] [--ref REF | --from REPO] [--service | --no-service] [--service-scope SCOPE]
+Usage: sh install.sh {polaris|star} [--init] [--dir DIR] [--ref REF | --from REPO] [--service | --no-service] [--service-scope SCOPE]
 
   --dir DIR      Installation directory (default: $HOME/constellation)
   --ref REF      GitHub branch, tag, or commit (default: main)
   --from REPO    Install from a local repository checkout
   --service              Configure a systemd service even without a terminal
   --no-service           Install the command only
+  --init                 Run the Star engine wizard before service setup
   --service-scope SCOPE  auto, system, or user (default: auto)
                          With a terminal, service setup runs by default
 EOF
@@ -32,11 +33,13 @@ source_repo=
 ref_selected=false
 service_mode=auto
 service_scope=auto
+init=false
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --dir|--prefix|--ref|--from|--service-scope) [ "$#" -ge 2 ] && [ -n "$2" ] || fail "missing value for $1" ;;
         --service) service_mode=yes; shift; continue ;;
         --no-service) service_mode=no; shift; continue ;;
+        --init) init=true; shift; continue ;;
         -h|--help) usage; exit 0 ;;
         *) fail "unknown option: $1" ;;
     esac
@@ -50,6 +53,12 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$install_dir" ] || fail 'set HOME or pass --dir'
+if [ "$init" = true ] && [ "$component" != star ]; then
+    fail '--init is available for Star only'
+fi
+if [ "$init" = true ] && [ "$service_scope" = user ]; then
+    fail 'Star presets require the system service scope'
+fi
 case "$install_dir" in
     /*) ;;
     *) install_dir="$(pwd)/$install_dir" ;;
@@ -76,8 +85,30 @@ fi
 mkdir -p -- "$install_dir"
 install_dir=$(cd "$install_dir" && pwd -P)
 program="$install_dir/$component.py"
+install_event() {
+    python3 - "$install_dir" "$component" "$$" "$phase" "$1" <<'PY'
+import logging.handlers
+import os
+from pathlib import Path
+import sys
+import time
+
+root, component, pid, phase, result = sys.argv[1:]
+os.umask(0o077)
+folder = Path(root) / "logs"
+folder.mkdir(mode=0o700, exist_ok=True)
+path = folder / f"{component}-install.log"
+if folder.is_symlink() or path.is_symlink():
+    sys.exit("Refusing symbolic links for logs")
+handler = logging.handlers.RotatingFileHandler(path, maxBytes=5 * 1024**2, backupCount=4, encoding="utf-8")
+logging.basicConfig(handlers=[handler], level=logging.INFO, format="%(message)s")
+logging.info("%s pid=%s phase=%s result=%s", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), pid, phase, result)
+PY
+}
+phase=source
+install_event started
 stage=$(mktemp "$install_dir/.$component.XXXXXX")
-trap 'rm -f -- "$stage"' 0
+trap 'rc=$?; rm -f -- "$stage"; install_event "exit_$rc"' 0
 trap 'exit 1' HUP INT TERM
 
 if [ -n "$source_repo" ]; then
@@ -94,6 +125,8 @@ else
     fi
 fi
 
+phase=validate
+install_event started
 python3 - "$stage" <<'PY'
 from pathlib import Path
 import sys
@@ -110,12 +143,21 @@ chmod 755 "$stage"
 mv -fT -- "$stage" "$program"
 printf 'Installed %s\nTo get started: %s --help\n' "$program" "$program"
 
+if [ "$init" = true ]; then
+    phase=engines
+    install_event started
+    "$program" --init
+fi
+
 if [ "$service_mode" = yes ] || { [ "$service_mode" = auto ] && [ -t 0 ]; }; then
-    python3 - "$component" "$program" "$service_scope" 3<&0 <<'PY'
+    phase=service
+    install_event started
+    python3 - "$component" "$program" "$service_scope" "$$" 3<&0 <<'PY'
 import getpass
 import http.client
 import ipaddress
 import json
+import logging.handlers
 import os
 import secrets
 import shlex
@@ -124,6 +166,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import urlsplit
@@ -310,6 +353,7 @@ def polaris_request(
 ) -> tuple[int, bytes]:
     endpoint = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     connection = http.client.HTTPSConnection(host, port, timeout=8, context=trust)
+    logging.info("phase=polaris_connect method=%s", method)
     try:
         try:
             connection.connect()
@@ -325,6 +369,7 @@ def polaris_request(
         try:
             connection.request(method, path, body=body, headers=headers or {})
             with connection.getresponse() as response:
+                logging.info("phase=polaris_response method=%s http=%d", method, response.status)
                 result = response.read(16_385)
                 if len(result) > 16_384:
                     raise ValueError("Polaris response is too large")
@@ -644,6 +689,7 @@ def enable_service(unit: Path, scope: str, previous_unit: Path | None) -> None:
     systemctl = shutil.which("systemctl")
     scope_option = f"--{scope}"
     if systemctl is None or subprocess.run([systemctl, scope_option, "daemon-reload"]).returncode:
+        logging.warning("phase=enable error=systemd_unavailable scope=%s", scope)
         print(f"The systemd {scope} manager is unavailable. When available, run: systemctl {scope_option} enable --now {unit.name}")
         return
     if previous_unit is not None and any(
@@ -659,10 +705,17 @@ def enable_service(unit: Path, scope: str, previous_unit: Path | None) -> None:
     subprocess.run([systemctl, scope_option, "enable", "--now", unit.name], check=True)
     if active:
         subprocess.run([systemctl, scope_option, "restart", unit.name], check=True)
+    logging.info("phase=enable status=enabled restart=%s", active)
     print(f"Enabled and started {unit.name} as a {scope} service")
 
 
 sys.stdin = os.fdopen(3, encoding="utf-8")
+log_path = Path(sys.argv[2]).parent / "logs" / (sys.argv[1] + "-install.log")
+os.umask(0o077)
+handler = logging.handlers.RotatingFileHandler(log_path, maxBytes=5 * 1024**2, backupCount=4, encoding="utf-8")
+logging.Formatter.converter = time.gmtime
+logging.basicConfig(handlers=[handler], level=logging.INFO, datefmt="%Y-%m-%dT%H:%M:%S",
+                    format="%(asctime)sZ %(levelname)s pid=" + sys.argv[4] + " %(message)s")
 try:
     scope = sys.argv[3]
     if scope == "auto":
@@ -670,10 +723,17 @@ try:
     if scope == "system" and os.geteuid() != 0:
         raise ValueError("run the installer as root to configure a system service")
     component = sys.argv[1]
+    logging.info("phase=configure scope=%s", scope)
     unit, previous_unit = configure_service(component, Path(sys.argv[2]), scope)
     if prepare_credentials(component, unit, scope):
+        logging.info("phase=enable scope=%s", scope)
         enable_service(unit, scope, previous_unit)
+    else:
+        logging.warning("phase=credentials status=pending")
 except (OSError, ValueError, http.client.HTTPException, subprocess.CalledProcessError) as error:
+    cause = error.__cause__ or error
+    logging.error("phase=service error=%s errno=%s exit=%s", type(cause).__name__,
+                  getattr(cause, "errno", None), getattr(cause, "returncode", None))
     sys.exit(f"Constellation: service setup failed: {error}")
 PY
 fi

@@ -42,6 +42,14 @@ Section 12 of the specification lists the information to gather about DS4, Unslo
 
 **Consequences.** Operators provision their own engine units and ComfyUI API workflows. A switch can leave a node unavailable if startup fails. ComfyUI reports graph output metadata and keeps media files locally. Tests simulate the three-node mixed queue, late model loading, busy workers and failed stops.
 
+## ADR-005 — Local provisioning and operational logs
+
+**Accepted 2026-12-18.** Hardware limits vary across workers. Provisioning must preserve single-file deployment and the local activation allowlist (§§7 and 10).
+
+**Decision.** Star detects memory and disk limits and proposes a reviewable plan. Use local systemd units for Dockerized Ollama and ComfyUI, native DS4 and isolated Studio. Publish profiles after setup. Resolve deferred downloads from the local catalog. Keep separate rotating UTC logs for installation, provisioning and operation. Correlate jobs by identifiers and omit payloads and process output.
+
+**Consequences.** Applying presets requires Linux system services and administrator access. Delayed downloads can exceed the queue timeout. Test memory limits, interrupted transfers, manual profile conflicts, log rotation and credential exclusion. Verify actual GPU loading on each hardware family before production use.
+
 ## ADR format
 
 Use an `ADR-NNN` title for each decision and include **status and date**, **context**, **decision**, and **consequences**. Link the relevant sections of the specification and identify what to verify if the decision affects the implementation.

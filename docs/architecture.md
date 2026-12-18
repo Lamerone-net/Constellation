@@ -81,6 +81,12 @@ Polaris stores a user's role, access window, total request limit and cumulative 
 
 Polaris verifies the access window on authentication and again inside the task admission transaction. Quota consumption commits with the queued task. Administrators read retained task statistics through a separate SQLite connection so reporting does not hold the scheduler lock. See [user administration](../README.md#manage-users-and-statistics).
 
+## Local Star provisioning
+
+The [Star wizard](../README.md#set-up-a-star) samples Linux hardware and writes a hardware snapshot, engine units and optional ComfyUI graphs. The local administrator selects model aliases. Each alias maps to a fixed engine and model ID. Star validates the complete profile list before replacing `engines.json`. The service links live under the system manager. Existing manual profiles retain their original definitions.
+
+During activation, Star stops managed engines and checks their ports. A generated profile must still match the local configuration before Star prepares its model. A local file lock serializes setup and deferred downloads. Ollama pulls through its CLI. Other models use versioned URLs and SHA-256 verification before publication. Star starts the requested unit and checks native readiness. A task stays queued throughout this process.
+
 ## Recovery and privacy
 
 - After a Polaris restart, pending assignments replay the same UUID and confirmed jobs resume polling. After a Star restart, unfinished jobs become `failed` with code `star_restarted`.
@@ -88,3 +94,4 @@ Polaris verifies the access window on authentication and again inside the task a
 - Delivery is *at least once*. A partition can cause duplicate execution. Polaris accepts a result only for the current assignment of a nonterminal task. It retries cancellation of superseded jobs with known IDs. Cancellation stops a mock immediately. A native backend can continue generating until its connection completes or times out. Star holds the slot until the worker exits and discards late results.
 - The client uses its own bearer key. Polaris uses the shared internal token for Star calls. Star uses the configured backend credentials. A reverse proxy can terminate public TLS while the internal connections use the Constellation CA. Keep administrator access to the registry and all tasks restricted.
 - Prompts and results are stored in the databases. Routine logs contain identifiers and status metadata. Cleanup removes terminal tasks after 30 days and terminal jobs after 7 days. Client names and key digests persist until revocation.
+- Separate [diagnostic logs](../README.md#diagnose-an-installation-or-job) use UTC and a process ID. Follow a task UUID across machines and a job UUID within an assignment. The HTTP handlers omit request URLs and headers. Setup records explicit phases and process exit codes.
