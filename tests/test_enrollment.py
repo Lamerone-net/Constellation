@@ -102,7 +102,8 @@ class EnrollmentTest(unittest.TestCase):
                 with connection.getresponse() as response:
                     self.assertEqual(200, response.status)
                 return
-            except ConnectionRefusedError:
+            except (ConnectionRefusedError, TimeoutError):
+                # Windows can time out on loopback before the listener has started.
                 time.sleep(0.1)
             finally:
                 connection.close()

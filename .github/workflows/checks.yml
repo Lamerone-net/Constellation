@@ -132,6 +132,8 @@ jobs:
           root_install="$scratch/root install"
           cleanup_root_test() {
               sudo -n rm -f -- "$system_unit" "$root_install"/{star.py,star.env,star.crt,star.key,constellation-star.service}
+              sudo -n rm -f -- "$root_install/logs/star-install.log"
+              if [ -d "$root_install/logs" ]; then sudo -n rmdir -- "$root_install/logs"; fi
               rm -rf -- "$scratch"
           }
           trap cleanup_root_test EXIT
