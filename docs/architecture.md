@@ -4,7 +4,7 @@ This document describes the architecture defined in the [specification](../CONST
 
 ## Polaris registry
 
-[`src/polaris/polaris.py`](../src/polaris/polaris.py) ships as a single file and uses Python 3.11+ with the standard library. It reads `stars.json` from its own directory and creates it on the first `stars set`. Pass `--registry` before the subcommand to use another file. The [example registry](../src/polaris/stars.example.json) shows `star_id`, `ip` (IPv4 or IPv6), `port` (default `8450`), and `scheme` (default `https`). Git ignores the local registry that holds your real node addresses.
+[`src/polaris/polaris.py`](../src/polaris/polaris.py) ships as a single Python 3.11+ file. PostgreSQL support uses Psycopg 3. It reads `stars.json` from its own directory and creates it on the first `stars set`. Pass `--registry` before the subcommand to use another file. The [example registry](../src/polaris/stars.example.json) shows `star_id`, `ip` (IPv4 or IPv6), `port` (default `8450`), and `scheme` (default `https`). Git ignores the local registry that holds your real node addresses.
 
 ```bash
 python src/polaris/polaris.py stars set spark-01 192.0.2.10 --port 8450
@@ -63,12 +63,12 @@ flowchart LR
     C[Client] -->|HTTPS · client key| P[Polaris]
     S[Paired Star] -->|HTTPS · heartbeat, long poll, results| P
     P -->|Direct HTTPS| L[Legacy Star]
-    P --- PD[(polaris.db)]
+    P --- PD[(Polaris database)]
     S --- SD[(star.db)]
     S -->|Chat or workflow| B[Active backend]
 ```
 
-Polaris combines IP-based nodes from `stars.json` with outbound workers in `polaris.db`. Each program owns a SQLite database in WAL mode. Run one instance per database. Polaris stores client and worker key digests, tasks and assignments next to the registry. Star stores jobs beside the program by default, configurable with `--db`.
+The local Polaris queue combines IP-based nodes from `stars.json` with paired workers in PostgreSQL or legacy SQLite. An optional [federation](federation.md) has its own replicated PostgreSQL database and dedicated outbound workers. Each scope has separate credentials, quota counters, assignments, results and receipts. Star stores jobs beside the program by default, configurable with `--db`.
 
 ### Outbound transport
 
@@ -88,7 +88,7 @@ The worker sends inventory and job reports over `POST /v1/worker/poll`. The resp
 
 Polaris stores a user's role, access window, total request limit and cumulative usage next to the key digest. The local CLI and authenticated admin endpoints share the same validation and database operations. The roles are `user` and `admin`. Named administrators may submit their own prompts and inspect all tasks. The bootstrap admin token grants administration and cross-user reads. Each client can cancel its own work.
 
-Polaris verifies the access window on authentication and again inside the task admission transaction. Quota consumption commits with the queued task. Administrators read retained task statistics through a separate SQLite connection so reporting does not hold the scheduler lock. See [user administration](../README.md#manage-users-and-statistics).
+Polaris verifies the access window on authentication and again inside the task admission transaction. Quota consumption commits with the queued task. Administrators read retained task statistics through a separate database connection so reporting does not hold the scheduler lock. See [user administration](../README.md#manage-users-and-statistics).
 
 ## Local Star provisioning
 

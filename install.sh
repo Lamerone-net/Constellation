@@ -10,7 +10,7 @@ Usage: sh install.sh {polaris|star} [--init] [--pair] [--dir DIR] [--ref REF | -
   --from REPO    Install from a local repository checkout
   --service              Configure a systemd service even without a terminal
   --no-service           Install the command only
-  --init                 Run the Star engine wizard before service setup
+  --init                 Set up Docker PostgreSQL for Polaris or run the Star engine wizard
   --pair                 Pair Star with a public Polaris HTTPS endpoint
   --service-scope SCOPE  auto, system, or user (default: auto)
                          With a terminal, service setup runs by default
@@ -56,13 +56,10 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$install_dir" ] || fail 'set HOME or pass --dir'
-if [ "$init" = true ] && [ "$component" != star ]; then
-    fail '--init is available for Star only'
-fi
 if [ "$pair" = true ] && [ "$component" != star ]; then
     fail '--pair is available for Star only'
 fi
-if [ "$init" = true ] && [ "$service_scope" = user ]; then
+if [ "$component" = star ] && [ "$init" = true ] && [ "$service_scope" = user ]; then
     fail 'Star presets require the system service scope'
 fi
 case "$install_dir" in
@@ -149,8 +146,14 @@ chmod 755 "$stage"
 mv -fT -- "$stage" "$program"
 printf 'Installed %s\nTo get started: %s --help\n' "$program" "$program"
 
+if [ "$component" = polaris ] && [ "$init" = false ] && [ "$service_mode" != no ] && [ -t 0 ] &&
+   [ ! -f "$install_dir/polaris.db" ] && [ ! -f "$install_dir/postgres.dsn" ]; then
+    printf 'Configure Docker PostgreSQL for this new Polaris? (yes/no) [yes]: '
+    read -r answer
+    case "$answer" in ''|y|Y|yes|YES) init=true ;; esac
+fi
 if [ "$init" = true ]; then
-    phase=engines
+    if [ "$component" = star ]; then phase=engines; else phase=database; fi
     install_event started
     "$program" --init
 fi

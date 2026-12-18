@@ -6,7 +6,9 @@ Constellation gives clients one REST API for running inference across local mach
 
 > **Confidentiality and responsible use.** Operators must keep prompts, documents and results confidential. Only use Stars whose owners you trust. Administrators can modify a server to copy content. Star owners are responsible for their systems and users are responsible for selecting the service and submitting authorized data. Read the [privacy notice](PRIVACY.md) before sending any material. It is also available in summary via `GET /v1/privacy`, `./polaris.py privacy` and `./star.py --privacy`.
 
-**Polaris** keeps the queue in SQLite and assigns work based on model readiness, free slots and machine load. Each **Star** runs on a compute node, reports its capabilities and executes jobs. Both programs ship as single Python files and use only the **Python 3.11+ standard library**.
+**Polaris** uses PostgreSQL for new interactive installations and supports existing SQLite queues. Each **Star** runs on a compute node, reports its capabilities and executes jobs. Both programs ship as single Python files for Python 3.11+. Star uses the standard library. PostgreSQL support uses Psycopg 3.
+
+**[PostgreSQL and federation guide](docs/federation.md)** · Keep requests local by default. Share selected work through a separate replicated database with automatic scheduler handoff, client retries and optional Star failover.
 
 [Install on Linux](#install-on-linux) · [Star setup](#set-up-a-star) · [Diagnostics](#diagnose-an-installation-or-job) · [Send a prompt](#send-a-prompt-through-polaris) · [Configure engine switching](#configure-engine-switching) · [Manage users and statistics](#manage-users-and-statistics)
 
@@ -16,7 +18,7 @@ Imagine three machines running DwarfStar4. Ten text prompts arrive, followed by 
 
 ```mermaid
 flowchart LR
-    C["Client"] -->|"Submit a prompt"| P["Polaris · SQLite queue"]
+    C["Client"] -->|"Submit a prompt"| P["Polaris · Task queue"]
     P -->|"Text"| A["Star A · DwarfStar4"]
     P -->|"Vision"| B["Star B · Unsloth Studio"]
     P -->|"Video"| D["Star C · ComfyUI"]
@@ -38,7 +40,9 @@ Automatic switching uses optional local systemd profiles. ComfyUI loads weights 
 
 Install Polaris first. You need Python 3.11+, `wget`, OpenSSL for managed certificates and systemd for service setup. Use the optional [Star wizard](#set-up-a-star) or keep your current inference services.
 
-**Upgrading an existing installation?** Update Polaris first, then migrate one idle Star at a time. See [pairing and migration](#pair-a-star-behind-a-firewall).
+**Upgrading an existing installation?** Update Polaris first. Existing SQLite databases stay in place until you [migrate during a maintenance window](docs/federation.md#migrate-an-existing-polaris). Move one idle Star at a time. See [pairing and migration](#pair-a-star-behind-a-firewall).
+
+For a new local PostgreSQL database, install Docker with Compose and Python pip. The interactive Polaris installer offers this setup by default. Use `polaris --init` as installer arguments to select it explicitly. An existing standalone database can also be supplied via a private connection file.
 
 ```bash
 # Central server
@@ -218,7 +222,7 @@ sh install.sh star --from . --no-service
 
 Check the admin probe for `slots_total` and `types` on ready nodes. Older gateways can answer health checks but cannot accept jobs.
 
-On the Polaris server, issue one key per client. The create command prints a JSON object with `client_id` and `api_key` once. Give the client only its API key. Polaris stores its SHA-256 digest in `polaris.db` beside `stars.json`. Key changes take effect on subsequent requests without a restart.
+On the Polaris server, issue one key per client. The create command prints a JSON object with `client_id` and `api_key` once. Give the client only its API key. Polaris stores its SHA-256 digest in the selected database. Key changes take effect on subsequent requests without a restart.
 
 ```bash
 cd ~/constellation

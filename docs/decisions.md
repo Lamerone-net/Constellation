@@ -66,6 +66,14 @@ Section 12 of the specification lists the information to gather about DS4, Unslo
 
 **Consequences.** Both components must support receipts. Machine owners remain responsible for external engine data and backups. Test lost receipts, restart, duplicate acknowledgements, mismatched IDs, private output removal and confinement of file cleanup to one job.
 
+## ADR-008 — Local PostgreSQL and optional strongly coordinated federation
+
+**Accepted 2026-12-18.** Approved tasks must survive the loss of a gateway. Private inputs must stay off the replication stream. Sharing a SQLite file between hosts would violate its locking assumptions.
+
+**Decision.** Keep one independent local database per Polaris, with an explicit SQLite migration and Psycopg 3 for PostgreSQL. Give each federation a separate PostgreSQL cluster using synchronous physical replication. Write changes, tombstones and audit events in the same transaction. Use one session advisory lock for scheduler election, a transaction lock for quota and assignment transitions, and a partial unique index on outstanding assignments. Each gateway can accept requests. Only enrolled outbound workers can pull from the shared queue.
+
+**Consequences.** A disconnected node can serve its local queue. Federated writes depend on a fenced primary and an eligible synchronous replica. Physical replication copies the entire dedicated database cluster. Admission checks cannot replace database leader election. Test concurrent submission, replica visibility, lost connectivity, gateway handoff, deletion, restart recovery and separation of local data. See the [operator guide](federation.md).
+
 ## ADR format
 
 Use an `ADR-NNN` title for each decision and include **status and date**, **context**, **decision**, and **consequences**. Link the relevant sections of the specification and identify what to verify if the decision affects the implementation.

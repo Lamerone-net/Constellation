@@ -1935,19 +1935,45 @@ def add_management(parser: argparse.ArgumentParser) -> None:
 
 
 class WorkerClient:
-    def __init__(self, origin: str, tls: ssl.SSLContext, token: str) -> None:
-        self.remote = Backend.from_url(origin, None)
-        if self.remote.scheme != "https" or urlsplit(origin).path.rstrip("/"):
-            raise ValueError("use the Polaris HTTPS origin without a path")
+    def __init__(self, origin: str, tls: ssl.SSLContext, token: str, *, federated: bool = False,
+                 federation_id: str = "", origins: list[str] | None = None) -> None:
+        self.federated = federated
+        self.federation_id = federation_id
+        self.remotes = []
+        for value in dict.fromkeys([origin, *(origins or [])]):
+            remote = Backend.from_url(value, None)
+            if remote.scheme != "https" or urlsplit(value).path.rstrip("/"):
+                raise ValueError("use the Polaris HTTPS origin without a path")
+            self.remotes.append(remote)
+        if len(self.remotes) > 1 and not (self.federated and federation_id):
+            raise ValueError("backup endpoints require a federation identity")
+        self.index = 0
         self.tls = tls
         self.token = token
 
     def post(self, action: str, data: dict) -> dict:
-        connection = self.remote.connect(40, self.tls)
+        try:
+            return self.send(action, data)
+        except (RequestError, OSError, http.client.HTTPException) as exc:
+            if action == "poll" and len(self.remotes) > 1 and (
+                    not isinstance(exc, RequestError) or exc.status >= 500):
+                self.index = (self.index + 1) % len(self.remotes)
+                LOG.warning("event=worker_failover endpoint_index=%d", self.index)
+            raise
+
+    def send(self, action: str, data: dict) -> dict:
+        connection = self.remotes[self.index].connect(5, self.tls)
         headers = {"Content-Type": "application/json"}
+        if self.federated:
+            headers["X-Constellation-Visibility"] = "federated"
+            if self.federation_id:
+                headers["X-Constellation-Federation"] = self.federation_id
         if action != "pair":
             headers["Authorization"] = "Bearer " + self.token
         try:
+            connection.connect()
+            if connection.sock:
+                connection.sock.settimeout(40)
             connection.request("POST", "/v1/worker/" + action, json.dumps(data).encode(), headers)
             with connection.getresponse() as response:
                 raw = response.read(8_000_001)
@@ -1960,12 +1986,14 @@ class WorkerClient:
                 reply = json.loads(raw)
                 if not isinstance(reply, dict):
                     raise ValueError("invalid Polaris response")
+                if self.federation_id and reply.get("federation_id") != self.federation_id:
+                    raise RequestError(503, "unexpected federation identity")
                 return reply
         finally:
             connection.close()
 
 
-def pair_star(root: Path, ca: str | None) -> None:
+def pair_star(root: Path, ca: str | None, federated: bool = False) -> None:
     print(PRIVACY_NOTICE)
     path = root / "pairing.json"
     if path.exists() and input("Replace existing pairing? [y/N]: ").lower().strip() not in ("y", "yes"):
@@ -1978,7 +2006,7 @@ def pair_star(root: Path, ca: str | None) -> None:
         raise ValueError("use a Star name with letters, digits, periods, underscores and hyphens")
     token = secrets.token_hex(32)
     binding = hashlib.sha256(token.encode()).hexdigest()
-    client = WorkerClient(origin, ssl.create_default_context(cafile=ca), token)
+    client = WorkerClient(origin, ssl.create_default_context(cafile=ca), token, federated=federated)
     client.post("pair", {"star_id": name, "binding": binding})
     print("Match this fingerprint on Polaris:", "-".join(binding[i:i+4].upper() for i in range(0, 12, 4)))
     for attempt in range(3):
@@ -1992,8 +2020,16 @@ def pair_star(root: Path, ca: str | None) -> None:
             continue
         if result.get("status") != "paired" or result.get("star_id") != name:
             raise ValueError("unexpected pairing response")
-        write_json(path, {"star_id": name, "url": origin, "token": token,
-                          "ca": str(Path(ca).resolve()) if ca else None})
+        config: dict = {"star_id": name, "url": origin, "token": token,
+                        "ca": str(Path(ca).resolve()) if ca else None}
+        if federated:
+            if not isinstance(result.get("origins"), list) or not result.get("federation_id"):
+                raise ValueError("Polaris did not confirm the requested federation")
+            print("Federation HTTPS endpoints:", ", ".join(result["origins"]))
+            trusted = input("Allow failover to these endpoints? [y/N]: ").lower().strip() in ("yes", "y")
+            config.update(federation_id=str(UUID(result["federation_id"])),
+                          origins=result["origins"] if trusted else [])
+        write_json(path, config)
         LOG.info("event=paired star_id=%s", name)
         print(f"Paired {name}. Start or restart Star to switch to outbound mode.")
         return
@@ -2109,8 +2145,11 @@ def main() -> None:
     add_management(parser)
     parser.add_argument("--privacy", action="store_true", help="Display the data handling notice")
     parser.add_argument("--pair", action="store_true", help="Pair with Polaris over outbound HTTPS")
+    parser.add_argument("--federated", action="store_true", help="Pair with the shared worker queue")
     parser.add_argument("--pair-ca", help="Optional trusted CA for pairing with a private Polaris origin")
     args = parser.parse_args()
+    if args.federated and not args.pair:
+        parser.error("--federated requires --pair")
     if args.privacy:
         print(PRIVACY_NOTICE)
         return
@@ -2119,7 +2158,7 @@ def main() -> None:
             parser.error("run --pair separately")
         try:
             configure_log(ROOT, "star-setup")
-            pair_star(ROOT, args.pair_ca)
+            pair_star(ROOT, args.pair_ca, args.federated)
         except (RequestError, ValueError, OSError, EOFError, http.client.HTTPException) as exc:
             LOG.error("event=pairing_failed error=%s http=%s", type(exc).__name__, getattr(exc, "status", None))
             parser.exit(1, f"Pairing failed: {exc}\n")
@@ -2165,7 +2204,9 @@ def main() -> None:
             if (not isinstance(saved, dict) or not isinstance(saved.get("url"), str) or
                     not isinstance(saved.get("token"), str) or not re.fullmatch("[0-9a-f]{64}", saved["token"])):
                 raise ValueError("invalid pairing.json")
-            client = WorkerClient(saved["url"], ssl.create_default_context(cafile=saved.get("ca")), saved["token"])
+            client = WorkerClient(saved["url"], ssl.create_default_context(cafile=saved.get("ca")), saved["token"],
+                                  federated=bool(saved.get("federation_id")), federation_id=saved.get("federation_id", ""),
+                                  origins=saved.get("origins"))
         token = get_token("POLARIS_TOKEN") if not client else secrets.token_hex(32)
         if token is None:
             raise ValueError("set POLARIS_TOKEN")

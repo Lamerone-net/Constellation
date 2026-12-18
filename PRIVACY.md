@@ -8,6 +8,8 @@ Polaris receives the request and selects a compatible Star. That Star and its in
 
 A server owner or administrator with privileged access can inspect memory, change Star, record network traffic at an endpoint, modify an engine or keep copies. **Pairing authenticates a node. It cannot certify what its administrator does.** Only submit sensitive material to a deployment whose operators and controls you trust.
 
+Local and federated queues use separate databases, accounts and workers. A request with `visibility: federated` and a federation key authorizes processing within the selected federation. Its members and their database administrators can access the replicated data, including prompts, attachments and results. Restricting the execution target does not restrict database replication. Use a local account for content that must stay outside the federation.
+
 ## Responsibilities
 
 - **Users** are responsible for choosing an appropriate service, having permission to submit the data, minimizing sensitive content and following applicable rules. Redact unnecessary identifiers, credentials and confidential passages before submitting a request.
@@ -21,7 +23,7 @@ This notice does not override mandatory legal obligations. Where the GDPR applie
 
 | Location | Default behavior in the current software |
 | --- | --- |
-| Polaris | Stores the submitted content and result in SQLite. Terminal tasks become eligible for hourly cleanup after 30 days. An authenticated owner can purge a terminal task earlier. |
+| Polaris | Stores submitted content and results in the configured database. Terminal tasks become eligible for hourly cleanup after 30 days. An authenticated owner can purge a terminal task earlier. Federated deletions replicate through PostgreSQL. Archived WAL, offline replicas, backups and legacy migration snapshots require separate retention controls. |
 | Star | Does not store original prompts as separate job inputs. Its temporary result may contain input text. After Polaris commits the result and confirms delivery, Star clears job content, including raw responses. It keeps IDs, final status and finish time for deduplication. These records and any unacknowledged terminal jobs become eligible for cleanup after seven days. |
 | Managed ComfyUI presets | Star copies supported media into the result, removes the temporary files it collected and requests deletion of the individual backend history entry. Interrupted workflows can leave files or backend history requiring operator cleanup. |
 | Logs | Constellation records operational metadata, IDs and error categories. Application logs exclude request bodies, credentials and generated content. Proxies and inference engines have independent logging settings. |

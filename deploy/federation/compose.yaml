@@ -1,0 +1,83 @@
+# Single-host rehearsal only. Keep the coordination network isolated.
+name: constellation-rehearsal
+x-etcd: &etcd
+  image: quay.io/coreos/etcd:v3.6.7
+  entrypoint: ["/usr/local/bin/etcd"]
+  networks: [coordination]
+x-etcd-env: &etcd-env
+  ETCD_INITIAL_CLUSTER: e1=http://e1:2380,e2=http://e2:2380,e3=http://e3:2380
+  ETCD_INITIAL_CLUSTER_STATE: new
+  ETCD_DATA_DIR: /etcd-data
+  ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
+  ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+x-pg: &pg
+  build: .
+  depends_on: [e1, e2, e3]
+  networks: [coordination, application]
+  stop_grace_period: 45s
+x-pg-env: &pg-env
+  PATRONI_SUPERUSER_PASSWORD: ${PATRONI_SUPERUSER_PASSWORD:?set a random lab password}
+  PATRONI_REPLICATION_PASSWORD: ${PATRONI_REPLICATION_PASSWORD:?set a separate random password}
+services:
+  e1:
+    <<: *etcd
+    volumes: ["etcd1:/etcd-data"]
+    environment:
+      <<: *etcd-env
+      ETCD_NAME: e1
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://e1:2380
+      ETCD_ADVERTISE_CLIENT_URLS: http://e1:2379
+  pg1:
+    <<: *pg
+    volumes: ["data1:/var/lib/postgresql"]
+    ports: ["127.0.0.1:55431:5432"]
+    environment:
+      <<: *pg-env
+      PATRONI_NAME: pg1
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: pg1:5432
+      PATRONI_RESTAPI_CONNECT_ADDRESS: pg1:8008
+  e2:
+    <<: *etcd
+    volumes: ["etcd2:/etcd-data"]
+    environment:
+      <<: *etcd-env
+      ETCD_NAME: e2
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://e2:2380
+      ETCD_ADVERTISE_CLIENT_URLS: http://e2:2379
+  pg2:
+    <<: *pg
+    volumes: ["data2:/var/lib/postgresql"]
+    ports: ["127.0.0.1:55432:5432"]
+    environment:
+      <<: *pg-env
+      PATRONI_NAME: pg2
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: pg2:5432
+      PATRONI_RESTAPI_CONNECT_ADDRESS: pg2:8008
+  e3:
+    <<: *etcd
+    volumes: ["etcd3:/etcd-data"]
+    environment:
+      <<: *etcd-env
+      ETCD_NAME: e3
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://e3:2380
+      ETCD_ADVERTISE_CLIENT_URLS: http://e3:2379
+  pg3:
+    <<: *pg
+    volumes: ["data3:/var/lib/postgresql"]
+    ports: ["127.0.0.1:55433:5432"]
+    environment:
+      <<: *pg-env
+      PATRONI_NAME: pg3
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: pg3:5432
+      PATRONI_RESTAPI_CONNECT_ADDRESS: pg3:8008
+networks:
+  coordination:
+    internal: true
+  application: {}
+volumes:
+  etcd1: {}
+  etcd2: {}
+  etcd3: {}
+  data1: {}
+  data2: {}
+  data3: {}

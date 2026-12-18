@@ -1,7 +1,7 @@
 # Constellation — Project specification
 
 > Reference for developers and AI agents implementing the system.
-> Specification version 0.12 (draft), dated 2026-12-18.
+> Specification version 0.13 (draft), dated 2026-12-18.
 > The deployed queue uses the static registry and polling described in [the architecture](docs/architecture.md). Registration, heartbeats, completion events, node draining and aggregate info remain planned.
 
 ---
@@ -13,7 +13,7 @@ Read this entire document before writing code.
 1. **Use documented LLM backend APIs.** Star forwards native requests to `ds4-server` and Unsloth Studio (§6.1). For the job worker, use the interface in §7 and a working `mock` adapter for tests. Mark unverified integrations with `# TODO: verify the actual API`.
 2. **Work by milestone** (§14). Finish each milestone with passing tests and runnable code.
 3. **Follow the API contracts** in §§5–6. Propose contract changes in the specification changelog.
-4. **Use Python 3.11+ and type hints.** Keep secrets out of the code. Ship Polaris and Star as single files, `src/polaris/polaris.py` and `src/star/star.py`, using only the standard library. Star forwards native payloads for validation by the backend.
+4. **Use Python 3.11+ and type hints.** Keep secrets out of the code. Ship Polaris and Star as single files, `src/polaris/polaris.py` and `src/star/star.py`. PostgreSQL support in Polaris uses Psycopg 3. Star uses the standard library and forwards native payloads for validation by the backend.
 5. When the specification leaves a choice open, choose the simplest option and record it as a short ADR in `docs/decisions.md`.
 
 ---
@@ -44,7 +44,7 @@ Constellation **receives inference requests at a single address and distributes 
 - An OpenAI-compatible endpoint.
 - A web dashboard.
 - Distributed fine-tuning. Version 1 uses Unsloth only for inference.
-- High availability for Polaris. Version 1 uses one Polaris instance.
+- Multi-primary writes during a partition. The optional [federation](docs/federation.md) uses one writable database primary.
 
 ---
 
@@ -76,7 +76,7 @@ Constellation **receives inference requests at a single address and distributes 
                    │  Client API   (port 8440)    │
                    │  Worker API   (port 8440)    │
                    │  Scheduler + Queue           │
-                   │  DB (SQLite)                 │
+                   │  DB (PostgreSQL or SQLite)   │
                    └───────┬───────────▲──────────┘
                            │           │
           dispatch / poll  │           │  register / heartbeat / events
@@ -699,7 +699,7 @@ delay_ms = 500
 | Web server | `http.server` | Polaris and Star each ship as a single Python file. |
 | HTTP client | `http.client` | Calls between components and to backends. |
 | Validation | Standard library types and functions | Star delegates native payload validation to the backends. |
-| Database | SQLite in WAL mode with `sqlite3` | Stores tasks, assignments, client key digests and Star jobs. |
+| Database | PostgreSQL with Psycopg 3 for Polaris, SQLite for Star and legacy queues | Stores tasks, assignments, client key digests and Star jobs. |
 | Configuration | `argparse`, `json` for `stars.json`, and `tomllib` for the planned TOML configuration | |
 | Logging | `logging` with JSON output | |
 | Metrics | `/metrics` endpoint | Open requirement for v1. |
@@ -815,7 +815,7 @@ Confirm these details before using them to guide implementation or deployment.
 - **Extended model provisioning** beyond the built-in Star preset catalog.
 - **Batch API** to submit multiple prompts in one request.
 - **Web monitoring dashboard**.
-- **High availability for Polaris** with shared PostgreSQL.
+- **Federation operations** with automated multi-site provisioning and disaster recovery drills.
 - **Jobs beyond inference**, including embeddings, Unsloth fine-tuning, and evaluations.
 - **Per-client quotas** for tokens or tasks per day.
 
@@ -866,6 +866,7 @@ with httpx.Client(base_url=POLARIS, headers=HEADERS, verify="ca.crt") as c:
 | 0.10 | 2026-12-18 | Optional Star hardware presets, model provisioning and local installation and runtime diagnostics. |
 | 0.11 | 2026-12-18 | Outbound HTTPS pairing, individual worker tokens, long polling, assignment leases and mixed legacy fleets. |
 | 0.12 | 2026-12-18 | Confidentiality notice, durable delivery receipts, worker content removal and inline media for managed presets. |
+| 0.13 | 2026-12-18 | PostgreSQL migration, independent local and federated visibility, member invitations, synchronous replication checks, failover and idempotent submissions. See [federation contract](docs/federation.md). |
 | 0.8 | 2026-12-18 | User management, roles, time windows, cumulative request limits, admin registry updates and usage statistics. |
 | 0.7 | 2026-12-18 | Persistent queue and jobs, UUID and timestamp aliases, typed requests, automatic first-free routing, polling and individual client keys. |
 | 0.6 | 2026-12-11 | Polaris-managed certificate authority and one-time HTTPS enrollment for Stars. |

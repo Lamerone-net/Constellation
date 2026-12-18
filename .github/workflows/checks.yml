@@ -9,6 +9,38 @@ permissions:
   contents: read
 
 jobs:
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6.2.0
+        with:
+          python-version: '3.11'
+      - name: Exercise PostgreSQL streaming replication and two HTTPS gateways
+        run: |
+          python -m pip install pytest 'psycopg[binary]==3.3.10'
+          TEST_POSTGRES=1 python -m pytest -q tests/test_postgres.py
+      - name: Verify the standalone Docker installer
+        run: |
+          prefix=$(mktemp -d)
+          sh install.sh polaris --from . --dir "$prefix" --no-service --init
+          "$prefix/polaris.py" database status
+          "$prefix/polaris.py" users create --name example > /dev/null
+          "$prefix/polaris.py" users list | grep example
+          docker compose -p "constellation-$(head -c 8 "$prefix/polaris.id")" -f "$prefix/postgres.compose.yaml" down
+      - name: Rehearse database election and replica recovery
+        working-directory: deploy/federation
+        run: |
+          export PATRONI_SUPERUSER_PASSWORD=$(openssl rand -hex 32)
+          export PATRONI_REPLICATION_PASSWORD=$(openssl rand -hex 32)
+          echo "::add-mask::$PATRONI_SUPERUSER_PASSWORD"
+          echo "::add-mask::$PATRONI_REPLICATION_PASSWORD"
+          docker compose up -d --build
+          python ../../tests/check_cluster.py || { docker compose ps -a; docker compose logs --tail 25; exit 1; }
+
   smoke:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5

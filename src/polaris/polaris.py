@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 from collections import deque
 from logging.handlers import RotatingFileHandler
 import hashlib
+import importlib
 import hmac
 import http.client
 import ipaddress
@@ -15,6 +17,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import ssl
@@ -31,8 +34,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Condition, Event, Thread
-from typing import Callable, TypeVar
-from urllib.parse import parse_qs
+from typing import Any, Callable, TypeVar
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
 
@@ -431,7 +434,548 @@ def validate_prompt(data: dict) -> None:
         raise ApiError(400, "reserved_parameter")
 
 
-def open_database(path: Path) -> sqlite3.Connection:
+class Record(tuple):
+    """Provide positional and named access, as in sqlite3.Row."""
+    names: tuple[str, ...]
+
+    def keys(self) -> tuple[str, ...]:
+        return self.names
+
+    def __getitem__(self, key: Any) -> Any:
+        return super().__getitem__(self.names.index(key) if isinstance(key, str) else key)
+
+
+def record_factory(cursor: Any) -> Callable:
+    names = tuple(col.name for col in cursor.description or ())
+
+    def make(values: tuple) -> Record:
+        row = Record(values)
+        row.names = names
+        return row
+
+    return make
+
+
+def pg_driver() -> Any:
+    packages = Path(__file__).resolve().with_name("polaris-packages")
+    if packages.is_dir() and str(packages) not in sys.path:
+        sys.path.insert(0, str(packages))
+    try:
+        return importlib.import_module("psycopg")
+    except ImportError:
+        raise ValueError("PostgreSQL requires psycopg. Run polaris.py --init or install psycopg[binary].") from None
+
+
+def db_secret(path: Path) -> str:
+    if path.is_symlink() or (os.name == "posix" and path.stat().st_mode & 0o077):
+        raise ValueError(f"require a private credential file (chmod 600): {path.name}")
+    value = path.read_text(encoding="utf-8").strip()
+    if not value:
+        raise ValueError(f"empty credential file: {path.name}")
+    return value
+
+
+def node_identity(root: Path) -> str:
+    path = root / "polaris.id"
+    with locked_path(path):
+        if not path.exists():
+            write_atomic(path, str(uuid4()).encode())
+        return str(UUID(path.read_text().strip()))
+
+
+class Postgres:
+    """One serialized connection per queue. Never replay a transaction of uncertain outcome."""
+
+    def __init__(self, dsn: str, node: str, *, federation: str = "") -> None:
+        self.driver = pg_driver()
+        self.dsn = dsn
+        self.node = node
+        self.federation = federation
+        self.conn: Any = None
+        self.transaction = False
+        self.leader = False
+        self.connect()
+
+    def connect(self) -> None:
+        try:
+            params = self.driver.conninfo.conninfo_to_dict(self.dsn)
+        except self.driver.Error:
+            raise ValueError("invalid PostgreSQL connection settings") from None
+        hosts = params.get("host", "").split(",")
+        if any(h and not h.startswith("/") and h not in ("localhost", "127.0.0.1", "::1") for h in hosts):
+            if params.get("sslmode") != "verify-full":
+                raise ValueError("network PostgreSQL connections require sslmode=verify-full")
+        try:
+            self.conn = self.driver.connect(self.dsn, autocommit=True, connect_timeout=4,
+                                            target_session_attrs="read-write", row_factory=record_factory,
+                                            application_name="polaris-" + self.node)
+            self.conn.execute("SET client_encoding='UTF8'")
+            self.conn.execute("SET TIME ZONE 0")
+            self.conn.execute("SET search_path=public")
+            self.conn.execute("SET lock_timeout='5s'")
+            self.conn.execute("SELECT set_config('constellation.node', %s, false)", (self.node,))
+            if self.federation:
+                self.conn.execute("SET synchronous_commit='remote_apply'")
+                result = self.conn.execute("SELECT id FROM federation WHERE singleton=1").fetchone()
+                if not result or result[0] != self.federation:
+                    self.close()
+                    raise ValueError("wrong federation database")
+            self.leader = False
+        except self.driver.Error as exc:
+            self.close()
+            raise sqlite3.OperationalError("PostgreSQL connection failed: " + type(exc).__name__) from None
+
+    def close(self) -> None:
+        if self.conn is not None:
+            self.conn.close()
+        self.leader = False
+
+    def execute(self, query: str, params: Any = ()) -> Any:
+        if query == "BEGIN IMMEDIATE":
+            if not self.transaction:
+                raise ValueError("transaction context required")
+            return None
+        if self.conn.closed and not self.transaction:
+            self.connect()
+        try:
+            if params:
+                return self.conn.execute(query.replace("?", "%s"), params)
+            return self.conn.execute(query)
+        except self.driver.Error as exc:
+            if not self.transaction or isinstance(exc, self.driver.OperationalError):
+                self.close()
+            raise sqlite3.OperationalError(f"PostgreSQL {type(exc).__name__} ({exc.sqlstate})") from None
+
+    def __enter__(self) -> Postgres:
+        if self.transaction:
+            raise RuntimeError("nested queue transaction")
+        self.execute("BEGIN")
+        self.transaction = True
+        try:
+            # Serialize admissions, quota charging and assignment transitions across processes.
+            self.execute("SELECT pg_advisory_xact_lock(617410,1)")
+            if self.federation:
+                self.check_member()
+        except BaseException:
+            self.__exit__(*sys.exc_info())
+            raise
+        return self
+
+    def __exit__(self, kind: Any, exc: Any, trace: Any) -> None:
+        try:
+            if not self.conn.closed:
+                self.execute("ROLLBACK" if kind else "COMMIT")
+            elif kind is None:
+                raise sqlite3.OperationalError("PostgreSQL connection lost during transaction")
+        except sqlite3.Error:
+            self.close()
+            raise
+        finally:
+            self.transaction = False
+
+    def check_member(self) -> None:
+        if not self.execute("SELECT 1 FROM members WHERE node_id=? AND enabled=1", (self.node,)).fetchone():
+            raise sqlite3.OperationalError("Polaris is not an active federation member")
+        self.require_replica()
+
+    def require_replica(self) -> None:
+        if not self.execute("""SELECT 1 WHERE NOT pg_is_in_recovery()
+                AND current_setting('synchronous_standby_names') <> ''
+                AND EXISTS (SELECT 1 FROM pg_stat_replication WHERE state='streaming'
+                            AND sync_state IN ('sync','quorum'))""").fetchone():
+            raise sqlite3.OperationalError("federation requires a synchronous PostgreSQL standby")
+
+    def scheduler(self) -> bool:
+        if self.federation:
+            self.check_member()
+        if not self.leader:
+            self.leader = self.execute("SELECT pg_try_advisory_lock(617410,2)").fetchone()[0]
+        return self.leader
+
+    def initialize(self, scope: str) -> None:
+        with self:
+            self.execute("""CREATE TABLE IF NOT EXISTS deployment (
+                singleton integer PRIMARY KEY CHECK(singleton=1), scope text NOT NULL, owner text NOT NULL
+            )""")
+            self.execute("INSERT INTO deployment VALUES(1,?,?) ON CONFLICT DO NOTHING", (scope, self.node))
+            entry = self.execute("SELECT scope,owner FROM deployment").fetchone()
+            if entry[0] != scope or (scope == "local" and entry[1] != self.node):
+                raise ValueError("database belongs to another node or visibility scope")
+            self.execute(PG_SCHEMA)
+
+
+PG_SCHEMA = """
+CREATE TABLE IF NOT EXISTS clients (
+    client_id text PRIMARY KEY, name text NOT NULL, digest text UNIQUE NOT NULL, role text NOT NULL DEFAULT 'user',
+    valid_from text, valid_until text, request_limit bigint, requests_used bigint NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    rowid bigint GENERATED BY DEFAULT AS IDENTITY UNIQUE, uuid text PRIMARY KEY, client_id text NOT NULL,
+    type text NOT NULL, prompt text, messages text, service text, model text, target_star text,
+    params text, metadata text, priority integer, timeout_s integer, status text NOT NULL, attempts integer DEFAULT 0,
+    star_id text, job_id text, created_at text, dispatched_at text, datetime_start text, datetime_end text,
+    output text, error text, origin_polaris text DEFAULT current_setting('constellation.node'),
+    version bigint NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS queue ON tasks(status,priority DESC,created_at);
+CREATE INDEX IF NOT EXISTS client_tasks ON tasks(client_id,created_at);
+CREATE INDEX IF NOT EXISTS age ON tasks(datetime_end);
+CREATE TABLE IF NOT EXISTS assignments (
+    rowid bigint GENERATED BY DEFAULT AS IDENTITY UNIQUE, task_id text REFERENCES tasks(uuid) ON DELETE CASCADE,
+    star_id text, job_id text, service text, state text, updated_at text, PRIMARY KEY(task_id,star_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_active ON assignments(task_id) WHERE state IN ('active','pending');
+CREATE INDEX IF NOT EXISTS worker_jobs ON assignments(star_id,state);
+CREATE TABLE IF NOT EXISTS workers (
+    star_id text PRIMARY KEY, digest text UNIQUE, enabled integer DEFAULT 1,
+    last_seen double precision, inventory text, command text
+);
+CREATE TABLE IF NOT EXISTS pairing (
+    singleton integer PRIMARY KEY CHECK(singleton=1), "window" text, expires double precision,
+    star_id text, binding text, code_hash text, failures integer DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS delivery_receipts (
+    star_id text, task_id text, job_id text, created_at text, rowid bigint GENERATED BY DEFAULT AS IDENTITY UNIQUE,
+    PRIMARY KEY(star_id,task_id,job_id)
+);
+CREATE TABLE IF NOT EXISTS request_keys (
+    client_id text, request_key text, task_id text REFERENCES tasks(uuid) ON DELETE CASCADE,
+    payload_hash text NOT NULL, PRIMARY KEY(client_id,request_key)
+);
+CREATE TABLE IF NOT EXISTS imports (source text PRIMARY KEY, imported_at timestamptz DEFAULT now());
+CREATE TABLE IF NOT EXISTS event_log (
+    sequence bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, event_id uuid DEFAULT gen_random_uuid(),
+    origin text NOT NULL, entity text NOT NULL, entity_id text NOT NULL, operation text NOT NULL,
+    version bigint, recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS tombstones (
+    entity text, entity_id text, deleted_at timestamptz DEFAULT clock_timestamp(),
+    PRIMARY KEY(entity,entity_id)
+);
+CREATE OR REPLACE FUNCTION polaris_event() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE ident text; revision bigint;
+BEGIN
+    IF TG_TABLE_NAME='tasks' THEN
+        ident := COALESCE(NEW.uuid,OLD.uuid);
+        revision := COALESCE(NEW.version,OLD.version);
+    ELSIF TG_TABLE_NAME='clients' THEN
+        ident := COALESCE(NEW.client_id,OLD.client_id);
+    ELSIF TG_TABLE_NAME='assignments' THEN
+        ident := COALESCE(NEW.task_id,OLD.task_id);
+        IF TG_OP='UPDATE' AND NEW.state=OLD.state THEN RETURN NEW; END IF;
+    ELSE
+        ident := COALESCE(NEW.star_id,OLD.star_id);
+        IF TG_OP='UPDATE' AND NEW.digest IS NOT DISTINCT FROM OLD.digest
+            AND NEW.enabled=OLD.enabled AND NEW.command IS NOT DISTINCT FROM OLD.command THEN RETURN NEW; END IF;
+    END IF;
+    INSERT INTO event_log(origin,entity,entity_id,operation,version)
+        VALUES(current_setting('constellation.node'),TG_TABLE_NAME,ident,TG_OP,revision);
+    IF TG_OP='DELETE' THEN
+        IF TG_TABLE_NAME <> 'assignments' THEN
+            INSERT INTO tombstones(entity,entity_id) VALUES(TG_TABLE_NAME,ident)
+                ON CONFLICT(entity,entity_id) DO UPDATE SET deleted_at=clock_timestamp();
+        END IF;
+        RETURN OLD;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE OR REPLACE FUNCTION bump_task_version() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.version := OLD.version + 1;
+    RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER task_version BEFORE UPDATE ON tasks
+    FOR EACH ROW EXECUTE FUNCTION bump_task_version();
+DO $$
+DECLARE name text;
+BEGIN
+    FOREACH name IN ARRAY ARRAY['tasks','clients','workers','assignments'] LOOP
+        EXECUTE format('CREATE OR REPLACE TRIGGER record_event AFTER INSERT OR UPDATE OR DELETE ON %I
+                        FOR EACH ROW EXECUTE FUNCTION polaris_event()',name);
+    END LOOP;
+END $$;
+"""
+
+
+FEDERATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS federation (
+    singleton integer PRIMARY KEY CHECK(singleton=1), id text UNIQUE NOT NULL, name text NOT NULL
+);
+CREATE TABLE IF NOT EXISTS members (
+    node_id text PRIMARY KEY, url text UNIQUE NOT NULL, enabled integer NOT NULL DEFAULT 1,
+    last_seen timestamptz, is_scheduler boolean NOT NULL DEFAULT false
+);
+CREATE TABLE IF NOT EXISTS invitations (
+    digest text PRIMARY KEY, expires timestamptz NOT NULL
+);
+"""
+
+
+def public_origin(value: str) -> str:
+    parsed = urlsplit(value)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+            or parsed.path.rstrip("/") or parsed.query or parsed.fragment or not value.isprintable()
+            or "\\" in value or parsed.port == 0):
+        raise ValueError("use a public HTTPS origin without a path or credentials")
+    return value.rstrip("/")
+
+
+def federation_db(root: Path) -> Postgres:
+    config = json.loads(db_secret(root / "federation.json"))
+    db = Postgres(config["dsn"], node_identity(root), federation=str(UUID(config["id"])))
+    try:
+        db.check_member()
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+def peer_urls(db: Postgres) -> list[str]:
+    return [r[0] for r in db.execute("SELECT url FROM members WHERE enabled=1 ORDER BY node_id")]
+
+
+def register_member(root: Path, dsn: str, url: str, *, name: str = "", invitation: str = "") -> str:
+    if (root / "federation.json").exists():
+        raise ValueError("this node is already configured")
+    url = public_origin(url)
+    identifier = str(uuid4())
+    node = node_identity(root)
+    with closing(Postgres(dsn, node)) as db:
+        db.require_replica()
+        db.execute("SET synchronous_commit='remote_apply'")
+        if name:
+            if not re.fullmatch("[a-zA-Z0-9._-]{1,64}", name):
+                raise ValueError("choose a short federation name")
+            db.initialize("federated")
+        with db:
+            if name:
+                db.execute(FEDERATION_SCHEMA)
+                if db.execute("SELECT 1 FROM federation").fetchone():
+                    raise ValueError("federation exists. Use federation join")
+                db.execute("INSERT INTO federation VALUES(1,?,?)", (identifier, name))
+            else:
+                identifier = db.execute("SELECT id FROM federation WHERE singleton=1").fetchone()[0]
+                digest = hashlib.sha256(invitation.encode()).hexdigest()
+                if not db.execute("DELETE FROM invitations WHERE digest=? AND expires>clock_timestamp()",
+                                  (digest,)).rowcount:
+                    raise ValueError("invalid or expired federation invitation")
+            db.execute("INSERT INTO members(node_id,url) VALUES(?,?)", (node, url))
+    write_atomic(root / "federation.json", json.dumps({"id": identifier, "dsn": dsn}).encode())
+    return identifier
+
+
+def federation_command(root: Path, args: argparse.Namespace) -> dict:
+    action = args.action
+    if action in ("create", "join"):
+        identifier = register_member(root, db_secret(args.dsn_file), args.url,
+                                     name=args.name if action == "create" else "",
+                                     invitation=getpass.getpass("Invitation: ").strip() if action == "join" else "")
+        return {"federation_id": identifier, "node_id": node_identity(root), "restart_required": True}
+    with closing(federation_db(root)) as db:
+        if action == "pair":
+            secret = secrets.token_urlsafe(32)
+            with db:
+                db.execute("DELETE FROM invitations WHERE expires<=clock_timestamp()")
+                db.execute("INSERT INTO invitations VALUES(?,clock_timestamp()+interval '60 seconds')",
+                           (hashlib.sha256(secret.encode()).hexdigest(),))
+            return {"invitation": secret, "expires_in": 60}
+        if action in ("remove", "leave"):
+            target = db.node if action == "leave" else str(UUID(args.node_id))
+            with db:
+                if not db.execute("SELECT 1 FROM members WHERE enabled=1 AND node_id<>?", (target,)).fetchone():
+                    raise ValueError("cannot remove the last member")
+                if not db.execute("UPDATE members SET enabled=0,is_scheduler=false WHERE node_id=? AND enabled=1",
+                                  (target,)).rowcount:
+                    raise ValueError("unknown member")
+            if target == db.node:
+                (root / "federation.json").unlink()
+            return {"removed": target, "restart_required": target == db.node}
+        if action == "events":
+            return {"events": [dict(row) for row in db.execute(
+                "SELECT * FROM event_log WHERE sequence>? ORDER BY sequence LIMIT 500", (args.after,))]}
+        if action == "sync":
+            # A committed marker with remote_apply is a synchronous replay barrier.
+            with db:
+                db.execute("""INSERT INTO event_log(origin,entity,entity_id,operation)
+                              VALUES(?,'federation',?,'BARRIER')""", (db.node, db.federation))
+        if action == "verify":
+            if db.execute("""SELECT 1 FROM tasks t JOIN tombstones d ON d.entity='tasks' AND d.entity_id=t.uuid
+                             UNION ALL SELECT 1 FROM assignments WHERE state IN ('pending','active')
+                             GROUP BY task_id HAVING count(*)>1""").fetchone():
+                raise ValueError("federation consistency check failed")
+        members = [dict(r) for r in db.execute("""SELECT node_id,url,enabled,last_seen,
+            (last_seen>clock_timestamp()-interval '30 seconds') AS online,is_scheduler FROM members ORDER BY url""")]
+        replicas = [dict(r) for r in db.execute("""SELECT application_name,state,sync_state,
+            pg_wal_lsn_diff(pg_current_wal_lsn(),replay_lsn)::bigint AS replay_lag_bytes
+            FROM pg_stat_replication""")]
+        return {"federation_id": db.federation, "node_id": db.node, "members": members, "replicas": replicas,
+                "sequence": db.execute("SELECT coalesce(max(sequence),0) FROM event_log").fetchone()[0]}
+
+
+MIGRATION_TABLES = ("clients", "tasks", "assignments", "workers", "delivery_receipts")
+
+
+def migrate_database(root: Path, dsn: str) -> dict:
+    """Copy one consistent SQLite snapshot. Publish the new DSN only after verification."""
+    source = root / "polaris.db"
+    if (root / "postgres.dsn").exists():
+        raise ValueError("PostgreSQL is already configured")
+    with closing(Postgres(dsn, node_identity(root))) as pg:
+        pg.initialize("local")
+        if not source.exists():
+            write_atomic(root / "postgres.dsn", dsn.encode())
+            return {"status": "initialized", "node_id": pg.node}
+        directory = root / "backups"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        backup = directory / f"polaris-{uuid4()}.db"
+        backup.touch(mode=0o600, exist_ok=False)
+        with closing(sqlite3.connect(source)) as locked, closing(sqlite3.connect(backup)) as snapshot:
+            locked.execute("BEGIN IMMEDIATE")
+            with closing(sqlite3.connect(source)) as reader:
+                reader.backup(snapshot)
+            if snapshot.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise ValueError("SQLite backup failed integrity check")
+            counts: dict[str, int] = {}
+            with closing(sqlite_database(backup)) as old, pg:
+                if pg.execute("SELECT 1 FROM imports").fetchone() or any(
+                    pg.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in MIGRATION_TABLES
+                ):
+                    raise ValueError("migration requires an empty destination database")
+                for table in MIGRATION_TABLES:
+                    columns = [c[1] for c in old.execute(f"PRAGMA table_info({table})")]
+                    target = {r[0] for r in pg.execute("""SELECT column_name FROM information_schema.columns
+                            WHERE table_schema=current_schema() AND table_name=?""", (table,))}
+                    if set(columns) - target:
+                        raise ValueError(f"unknown source columns in {table}")
+                    if "rowid" in target:
+                        columns.insert(0, "rowid")
+                    fields = ",".join(columns)
+                    marks = ",".join("?" for _ in columns)
+                    counts[table] = 0
+                    for row in old.execute(f"SELECT {fields} FROM {table} ORDER BY rowid"):
+                        result = pg.execute(f"INSERT INTO {table} ({fields}) VALUES ({marks}) RETURNING {fields}",
+                                            tuple(row)).fetchone()
+                        if tuple(row) != tuple(result):
+                            raise ValueError(f"migration verification failed for {table}")
+                        counts[table] += 1
+                    if counts[table] != pg.execute(f"SELECT count(*) FROM {table}").fetchone()[0]:
+                        raise ValueError(f"row count mismatch in {table}")
+                    if "rowid" in target:
+                        pg.execute(f"""SELECT setval(pg_get_serial_sequence('{table}','rowid'),
+                            coalesce(max(rowid),0)+1,false) FROM {table}""")
+                pg.execute("INSERT INTO imports(source) VALUES (?)", (backup.name,))
+            write_atomic(root / "postgres.dsn", dsn.encode())
+            return {"status": "migrated", "node_id": pg.node, "backup": str(backup), "rows": counts}
+
+
+def service_active(root: Path) -> bool:
+    if sys.platform != "linux" or not shutil.which("systemctl"):
+        return False
+    unit = root / "constellation-polaris.service"
+    if not unit.is_file():
+        return False
+    return any(subprocess.run(["systemctl", scope, "is-active", "--quiet", unit.name],
+                              capture_output=True, timeout=5).returncode == 0
+               for scope in ("--system", "--user"))
+
+
+def setup_postgres(root: Path, external: Path | None, port: int) -> None:
+    if (root / "postgres.dsn").exists():
+        with closing(open_database(root / "polaris.db")) as db:
+            db.execute("SELECT 1")
+        print("Existing PostgreSQL connection verified.")
+        return
+    if not 1 <= port <= 65535:
+        raise ValueError("invalid PostgreSQL port")
+    if (root / "polaris.db").exists():
+        if service_active(root):
+            raise ValueError("stop constellation-polaris.service before migrating")
+        print("Stop the Polaris service before migrating. A private SQLite backup will be created.")
+        if input("Migrate the existing database now? [y/N]: ").strip().lower() not in ("yes", "y"):
+            raise ValueError("migration cancelled")
+    try:
+        pg_driver()
+    except ValueError:
+        packages = Path(__file__).resolve().with_name("polaris-packages")
+        subprocess.run([sys.executable, "-m", "pip", "install", "--target", str(packages),
+                        "psycopg[binary]==3.3.10"], check=True)
+        importlib.invalidate_caches()
+        pg_driver()
+    if external:
+        dsn = db_secret(external)
+    else:
+        if not shutil.which("docker"):
+            raise ValueError("install Docker with the Compose plugin or provide --dsn-file")
+        secret = root / "postgres.password"
+        if not secret.exists():
+            write_atomic(secret, secrets.token_hex(32).encode())
+        password = db_secret(secret)
+        if not re.fullmatch("[0-9a-f]{64}", password):
+            raise ValueError("unexpected postgres.password format")
+        compose = root / "postgres.compose.yaml"
+        manifest = f"""# Generated by Constellation
+services:
+  postgres:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: constellation
+      POSTGRES_USER: polaris
+      POSTGRES_PASSWORD_FILE: /run/secrets/password
+      POSTGRES_INITDB_ARGS: --data-checksums
+    secrets: [password]
+    ports: ["127.0.0.1:{port}:5432"]
+    volumes: ["./postgres:/var/lib/postgresql"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "polaris", "-d", "constellation"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+secrets:
+  password:
+    file: ./postgres.password
+"""
+        if compose.exists() and compose.read_text() != manifest:
+            raise ValueError("existing PostgreSQL Compose file differs. Review before retrying")
+        write_atomic(compose, manifest.encode())
+        subprocess.run(["docker", "compose", "-p", "constellation-" + node_identity(root)[:8],
+                        "-f", str(compose), "up", "-d", "--wait"], check=True)
+        # Reserve the image's bootstrap role for setup. Polaris gets a dedicated non-superuser.
+        app_secret = root / "polaris.password"
+        if not app_secret.exists():
+            write_atomic(app_secret, secrets.token_hex(32).encode())
+        app_password = db_secret(app_secret)
+        if not re.fullmatch("[0-9a-f]{64}", app_password):
+            raise ValueError("unexpected polaris.password format")
+        admin = f"postgresql://polaris:{password}@127.0.0.1:{port}/constellation"
+        with closing(Postgres(admin, node_identity(root))) as db, db:
+            if not db.execute("SELECT 1 FROM pg_roles WHERE rolname='constellation_app'").fetchone():
+                db.execute(f"CREATE ROLE constellation_app LOGIN PASSWORD '{app_password}'")
+            db.execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
+            db.execute("GRANT USAGE,CREATE ON SCHEMA public TO constellation_app")
+        dsn = f"postgresql://constellation_app:{app_password}@127.0.0.1:{port}/constellation"
+    print(json.dumps(migrate_database(root, dsn), indent=2))
+
+
+def open_database(path: Path, *, federated: bool = False) -> Any:
+    root = path.parent
+    if federated:
+        return federation_db(root)
+    if (root / "postgres.dsn").is_file():
+        db = Postgres(db_secret(root / "postgres.dsn"), node_identity(root))
+        try:
+            scope = db.execute("SELECT scope,owner FROM deployment").fetchone()
+            if not scope or scope != ("local", db.node):
+                raise ValueError("local database identity mismatch")
+        except BaseException:
+            db.close()
+            raise
+        return db
+    return sqlite_database(path)
+
+
+def sqlite_database(path: Path) -> sqlite3.Connection:
     path.touch(mode=0o600, exist_ok=True)
     db = sqlite3.connect(path, check_same_thread=False)
     db.row_factory = sqlite3.Row
@@ -549,6 +1093,8 @@ def save_user(db: sqlite3.Connection, changes: dict, client_id: str | None = Non
         fields = (name.strip(), role, start, end, limit)
         if client_id is None:
             client_id, key = str(uuid4()), secrets.token_urlsafe(32)
+            if getattr(db, "federation", ""):
+                key = "fed." + key
             digest = hashlib.sha256(key.encode()).hexdigest()
             db.execute("""INSERT INTO clients
                 (name,role,valid_from,valid_until,request_limit,client_id,digest) VALUES (?,?,?,?,?,?,?)""",
@@ -580,7 +1126,7 @@ def check_access(row: sqlite3.Row | None) -> sqlite3.Row:
 def statistics(db: sqlite3.Connection, since: object = None, until: object = None) -> dict:
     first, last = time_range(since, until)
     # Group only metadata. Count missing usage separately from a reported zero.
-    rows = db.execute("""
+    sql = """
         SELECT t.client_id,c.name,t.star_id,t.type,t.status,count(*) AS requests,
             count(json_extract(t.output,'$.usage.prompt_tokens')) AS usage_reports,
             total(json_extract(t.output,'$.usage.prompt_tokens')) AS input_tokens,
@@ -589,8 +1135,13 @@ def statistics(db: sqlite3.Connection, since: object = None, until: object = Non
             count(json_extract(t.output,'$.timing.inference_ms')) AS timings
         FROM tasks t LEFT JOIN clients c ON t.client_id=c.client_id
         WHERE t.created_at>=? AND t.created_at<?
-        GROUP BY t.client_id,t.star_id,t.type,t.status
-    """, (first or "", last or "9999-12-31T23:59:59.999999+00:00"))
+        GROUP BY t.client_id,c.name,t.star_id,t.type,t.status
+    """
+    if isinstance(db, Postgres):
+        sql = re.sub(r"json_extract\(t.output,'\$\.(\w+)\.(\w+)'\)",
+                     r"(t.output::jsonb->'\1'->>'\2')::double precision", sql)
+        sql = re.sub(r"total\((.*?)\) AS", r"coalesce(sum(\1),0) AS", sql)
+    rows = db.execute(sql, (first or "", last or "9999-12-31T23:59:59.999999+00:00"))
     totals: dict = {}
     by_user: dict[str, dict] = {}
     by_star: dict[str | None, dict] = {}
@@ -618,6 +1169,7 @@ def statistics(db: sqlite3.Connection, since: object = None, until: object = Non
 
 def task_view(row: sqlite3.Row, full: bool, raw: bool) -> dict:
     item = dict(row)
+    item.pop("rowid", None)
     item.update(task_id=row["uuid"], started_at=row["datetime_start"], finished_at=row["datetime_end"])
     item["error"] = {"code": row["error"]} if row["error"] else None
     item["metadata"] = json.loads(row["metadata"])
@@ -670,12 +1222,13 @@ def pairing_cli(db: sqlite3.Connection) -> None:
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT 1 FROM pairing WHERE expires>?", (time.time(),)).fetchone():
             raise ValueError("another pairing session is active")
-        db.execute("INSERT OR REPLACE INTO pairing(singleton,window,expires) VALUES (1,?,?)",
+        db.execute("DELETE FROM pairing")
+        db.execute('INSERT INTO pairing(singleton,"window",expires) VALUES (1,?,?)',
                    (window, time.time() + 180))
     print("Pairing open for 3 minutes. Run star.py --pair on the worker.", flush=True)
     try:
         while True:
-            row = db.execute("SELECT * FROM pairing WHERE window=? AND expires>?", (window, time.time())).fetchone()
+            row = db.execute('SELECT * FROM pairing WHERE "window"=? AND expires>?', (window, time.time())).fetchone()
             if not row:
                 raise ValueError("pairing expired or closed")
             if row["binding"]:
@@ -687,13 +1240,13 @@ def pairing_cli(db: sqlite3.Connection) -> None:
         code = f"{secrets.randbelow(100_000_000):08d}"
         expires = time.time() + 60
         with db:
-            changed = db.execute("UPDATE pairing SET expires=?,code_hash=? WHERE window=? AND expires>?",
+            changed = db.execute('UPDATE pairing SET expires=?,code_hash=? WHERE "window"=? AND expires>?',
                                  (expires, hashlib.sha256(code.encode()).hexdigest(), window, time.time()))
             if not changed.rowcount:
                 raise ValueError("pairing expired")
         print(f"Pairing code: {code[:4]}-{code[4:]} (60 seconds, 3 attempts)", flush=True)
         while time.time() < expires:
-            if not db.execute("SELECT 1 FROM pairing WHERE window=?", (window,)).fetchone():
+            if not db.execute('SELECT 1 FROM pairing WHERE "window"=?', (window,)).fetchone():
                 if db.execute("SELECT 1 FROM workers WHERE digest=?", (row["binding"],)).fetchone():
                     print(f"Paired {row['star_id']}")
                     return
@@ -702,7 +1255,7 @@ def pairing_cli(db: sqlite3.Connection) -> None:
         raise ValueError("pairing expired")
     finally:
         with db:
-            db.execute("DELETE FROM pairing WHERE window=?", (window,))
+            db.execute('DELETE FROM pairing WHERE "window"=?', (window,))
 
 
 def pair_request(db: sqlite3.Connection, registry: Path, data: dict, digest: str | None) -> dict:
@@ -719,7 +1272,8 @@ def pair_request(db: sqlite3.Connection, registry: Path, data: dict, digest: str
                 raise ApiError(400, "invalid_pairing_request")
             if row["binding"] and (binding != row["binding"] or name != row["star_id"]):
                 raise ApiError(409, "pairing_busy")
-            if name in load_registry(registry) or db.execute("SELECT 1 FROM workers WHERE star_id=?", (name,)).fetchone():
+            if ((not getattr(db, "federation", "") and name in load_registry(registry))
+                    or db.execute("SELECT 1 FROM workers WHERE star_id=?", (name,)).fetchone()):
                 raise ApiError(409, "star_id_in_use")
             db.execute("UPDATE pairing SET star_id=?,binding=?", (name, binding))
             return {"status": "pending"}
@@ -728,7 +1282,7 @@ def pair_request(db: sqlite3.Connection, registry: Path, data: dict, digest: str
         code = data.get("code")
         if (isinstance(code, str) and re.fullmatch("[0-9]{8}", code)
                 and hmac.compare_digest(row["code_hash"], hashlib.sha256(code.encode()).hexdigest())):
-            if row["star_id"] in load_registry(registry):
+            if not getattr(db, "federation", "") and row["star_id"] in load_registry(registry):
                 raise ApiError(409, "star_id_in_use")
             db.execute("INSERT INTO workers(star_id,digest) VALUES (?,?)", (row["star_id"], digest))
             db.execute("DELETE FROM pairing")
@@ -757,7 +1311,7 @@ def manage_worker(db: sqlite3.Connection, name: str, action: str) -> dict:
         elif action in ("disable", "enable"):
             if not row["digest"]:
                 raise ValueError("revoked credentials cannot be enabled")
-            db.execute("UPDATE workers SET enabled=?, command=NULL WHERE star_id=?", (action == "enable", name))
+            db.execute("UPDATE workers SET enabled=?, command=NULL WHERE star_id=?", (int(action == "enable"), name))
         elif action in ("refresh", "unload"):
             if worker_view(row)["connection"] != "online" or row["command"]:
                 raise ValueError("Star is offline or already has a pending command")
@@ -776,10 +1330,11 @@ def manage_worker(db: sqlite3.Connection, name: str, action: str) -> dict:
 class TaskQueue:
     def __init__(self, registry: Path, probe: NodeProbe | None, poll_interval: float,
                  queue_timeout: int, max_queue: int, max_attempts: int, offline_after: float,
-                 rate_limit: int) -> None:
+                 rate_limit: int, *, federated: bool = False) -> None:
         self.registry = registry
+        self.federated = federated
         self.probe = probe
-        self.db = open_database(registry.with_name("polaris.db"))
+        self.db = open_database(registry.with_name("polaris.db"), federated=federated)
         self.changed = Condition()
         self.wake = Event()
         self.stop = Event()
@@ -805,7 +1360,7 @@ class TaskQueue:
             self.db.close()
 
     def nodes(self) -> dict[str, Star]:
-        nodes = load_registry(self.registry)
+        nodes = {} if self.federated else load_registry(self.registry)
         with self.changed:
             for row in self.db.execute("SELECT star_id FROM workers"):
                 nodes[row[0]] = PullStar(row[0])
@@ -920,6 +1475,8 @@ class TaskQueue:
             deadline = time.monotonic() + (0 if data.get("wait") is False else 25)
             while not self.stop.is_set():
                 row = self.worker(digest)
+                if self.federated:
+                    self.db.check_member()
                 work = self.db.execute("""SELECT a.task_id,a.job_id,a.state,a.service,t.status FROM assignments a
                     JOIN tasks t ON t.uuid=a.task_id WHERE a.star_id=? AND a.state!='closed' ORDER BY a.rowid""",
                                        (name,)).fetchall()
@@ -956,8 +1513,15 @@ class TaskQueue:
             row = self.db.execute(f"SELECT {USER_COLUMNS} FROM clients WHERE digest=?", (digest,)).fetchone()
             return check_access(row)
 
-    def submit(self, client: str, data: dict) -> dict:
+    def submit(self, client: str, data: dict, request_key: str | None = None) -> dict:
         validate_prompt(data)
+        visibility = "federated" if self.federated else "local"
+        if data.get("visibility", "local") != visibility:
+            raise ApiError(400, "visibility_mismatch")
+        if request_key is not None and (not isinstance(self.db, Postgres)
+                                        or not re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", request_key)):
+            raise ApiError(400, "invalid_or_unsupported_idempotency_key")
+        fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest() if request_key else ""
         stars = self.nodes()
         if not self.probe and not any(isinstance(s, PullStar) for s in stars.values()):
             raise ApiError(503, "star_token_not_configured")
@@ -981,6 +1545,15 @@ class TaskQueue:
             row = check_access(self.db.execute(
                 f"SELECT {USER_COLUMNS} FROM clients WHERE client_id=?", (client,)
             ).fetchone())
+            if request_key:
+                replay = self.db.execute("""SELECT t.uuid,t.status,t.created_at,k.payload_hash FROM request_keys k
+                    JOIN tasks t ON t.uuid=k.task_id WHERE k.client_id=? AND k.request_key=?""",
+                    (client, request_key)).fetchone()
+                if replay:
+                    if not hmac.compare_digest(replay["payload_hash"], fingerprint):
+                        raise ApiError(409, "idempotency_key_conflict")
+                    return {"uuid": replay["uuid"], "task_id": replay["uuid"], "status": replay["status"],
+                            "created_at": replay["created_at"], "visibility": visibility}
             if row["request_limit"] is not None and row["requests_used"] >= row["request_limit"]:
                 raise ApiError(429, "request_limit_exceeded")
             created = utc_now()
@@ -1000,9 +1573,11 @@ class TaskQueue:
                  data.get("service"), data.get("model"), target,
                  json.dumps(data.get("params", {})), json.dumps(data.get("metadata", {})),
                  data.get("priority", 5), data.get("timeout_s", 600), created))
+            if request_key:
+                self.db.execute("INSERT INTO request_keys VALUES(?,?,?,?)", (client, request_key, task_id, fingerprint))
         LOG.info("task_id=%s status=queued type=%s", task_id, kind)
         self.wake.set()
-        return {"uuid": task_id, "task_id": task_id, "status": "queued", "created_at": created}
+        return {"uuid": task_id, "task_id": task_id, "status": "queued", "created_at": created, "visibility": visibility}
 
     def detail(self, client: str, task_id: str, wait: int, raw: bool, delete: bool, purge: bool) -> dict:
         deadline = time.monotonic() + wait
@@ -1024,8 +1599,8 @@ class TaskQueue:
                     continue
                 remaining = deadline - time.monotonic()
                 if row["status"] in TERMINAL or remaining <= 0:
-                    return task_view(row, True, raw)
-                self.changed.wait(remaining)
+                    return {**task_view(row, True, raw), "visibility": "federated" if self.federated else "local"}
+                self.changed.wait(min(remaining, 0.5) if self.federated else remaining)
                 if self.stop.is_set():
                     raise ApiError(503, "shutting_down")
 
@@ -1054,9 +1629,10 @@ class TaskQueue:
                 if len(items) == limit:
                     cursor = str(items[-1]["rowid"])
                     break
-                items.append(task_view(row, full, query.get("include_raw") != "false"))
+                items.append({**task_view(row, full, query.get("include_raw") != "false"), "rowid": row["rowid"]})
             for item in items:
                 item.pop("rowid")
+                item["visibility"] = "federated" if self.federated else "local"
         return {"items": items, "next_cursor": cursor}
 
     def finish(self, task_id: str, status: str, error: str | None = None, output: str | None = None) -> None:
@@ -1153,11 +1729,25 @@ class TaskQueue:
 
     def run(self) -> None:
         last_probe = -10.0
+        heartbeat = 0.0
         cleanup = 0.0
         with ThreadPoolExecutor(max_workers=8) as pool:
             while not self.stop.is_set():
                 self.wake.clear()
                 try:
+                    if isinstance(self.db, Postgres):
+                        with self.changed:
+                            leader = self.db.scheduler()
+                            if self.federated and time.monotonic() >= heartbeat:
+                                with self.db:
+                                    if leader:
+                                        self.db.execute("UPDATE members SET is_scheduler=false WHERE is_scheduler")
+                                    self.db.execute("UPDATE members SET last_seen=clock_timestamp(),is_scheduler=? "
+                                                    "WHERE node_id=?", (leader, self.db.node))
+                                heartbeat = time.monotonic() + 5
+                        if not leader:
+                            self.wake.wait(0.5)
+                            continue
                     stars = self.nodes()
                     now = time.monotonic()
                     if now >= cleanup:
@@ -1197,6 +1787,9 @@ class TaskQueue:
                     if waiting:
                         self.schedule()
                 except Exception as exc:
+                    if isinstance(self.db, Postgres):
+                        with self.changed:
+                            self.db.close()
                     LOG.error("event=scheduler_failed error=%s", type(exc).__name__)
                 self.wake.wait(min(1.0, self.interval))
 
@@ -1234,6 +1827,8 @@ class TaskQueue:
                     continue
                 task_id = row["uuid"]
                 with self.changed, self.db:
+                    if isinstance(self.db, Postgres) and not self.db.leader:
+                        return
                     task = self.db.execute("SELECT * FROM tasks WHERE uuid=? AND status='queued'",
                                            (task_id,)).fetchone()
                     if not task:
@@ -1245,8 +1840,8 @@ class TaskQueue:
                         if not eligible:
                             free[star] = 0
                             continue
-                    reserved = self.db.execute("""INSERT OR IGNORE INTO assignments
-                        (task_id, star_id, service, state, updated_at) VALUES (?,?,?,'pending',?)""",
+                    reserved = self.db.execute("""INSERT INTO assignments
+                        (task_id, star_id, service, state, updated_at) VALUES (?,?,?,'pending',?) ON CONFLICT DO NOTHING""",
                         (task_id, star.star_id, info["service"], utc_now()))
                     if not reserved.rowcount:
                         excluded.add(star.star_id)
@@ -1423,7 +2018,8 @@ class TaskQueue:
                                 (utc_now(), task_id, job_id))
                 return
             # Commit the cleanup request with the terminal result. Delivery runs only after commit.
-            self.db.execute("INSERT OR IGNORE INTO delivery_receipts VALUES (?,?,?,?)",
+            self.db.execute("""INSERT INTO delivery_receipts(star_id,task_id,job_id,created_at)
+                            VALUES (?,?,?,?) ON CONFLICT DO NOTHING""",
                             (row["star_id"], task_id, job_id, utc_now()))
             self.wake.set()
             self.db.execute("UPDATE assignments SET state='closed' WHERE task_id=? AND job_id=?", (task_id, job_id))
@@ -1473,9 +2069,31 @@ class PolarisServer(ThreadingHTTPServer):
         super().__init__(address, PolarisHandler)
         self.tasks = TaskQueue(registry, probe, poll_interval, queue_timeout, max_queue, max_attempts,
                                offline_after, rate_limit)
+        self.shared: TaskQueue | None = None
+        self.shutdown_federation = Event()
+        self.connector: Thread | None = None
+        if (registry.parent / "federation.json").is_file():
+            def connect() -> None:
+                while not self.shutdown_federation.is_set():
+                    try:
+                        self.shared = TaskQueue(registry, None, poll_interval, queue_timeout, max_queue,
+                                                max_attempts, offline_after, rate_limit, federated=True)
+                        LOG.info("event=federation_connected")
+                        return
+                    except (sqlite3.Error, OSError, ValueError, KeyError) as exc:
+                        LOG.warning("event=federation_unavailable error=%s", type(exc).__name__)
+                        self.shutdown_federation.wait(5)
+            self.connector = Thread(target=connect, daemon=True)
+            self.connector.start()
 
     def server_close(self) -> None:
         super().server_close()
+        if getattr(self, "connector", None) is not None:
+            self.shutdown_federation.set()
+            if self.connector:
+                self.connector.join()
+            if self.shared:
+                self.shared.close()
         if hasattr(self, "tasks"):
             self.tasks.close()
 
@@ -1498,6 +2116,22 @@ class PolarisServer(ThreadingHTTPServer):
 
 class PolarisHandler(BaseHTTPRequestHandler):
     server: PolarisServer
+    queue: TaskQueue
+
+    def select_queue(self) -> TaskQueue:
+        scope = self.headers.get("X-Constellation-Visibility", "local")
+        if scope not in ("local", "federated"):
+            raise ApiError(400, "invalid_visibility")
+        if scope == "federated" or self.headers.get("Authorization", "").startswith("Bearer fed."):
+            queue = self.server.shared
+            if queue is None:
+                raise ApiError(503, "federation_unavailable")
+            if self.headers.get("X-Constellation-Federation", queue.db.federation) != queue.db.federation:
+                raise ApiError(503, "wrong_federation")
+            with queue.changed:
+                queue.db.check_member()
+            return queue
+        return self.server.tasks
 
     def log_message(self, format: str, *args: object) -> None:
         return
@@ -1538,7 +2172,7 @@ class PolarisHandler(BaseHTTPRequestHandler):
             if admin_only or self.command == "GET":
                 return "admin"
             raise ApiError(401, "client_key_required")
-        user = self.server.tasks.authenticate(credentials[0])
+        user = self.queue.authenticate(credentials[0])
         if admin_only and user["role"] != "admin":
             raise ApiError(403, "admin_required")
         if user["role"] == "admin" and self.command == "GET":
@@ -1546,10 +2180,18 @@ class PolarisHandler(BaseHTTPRequestHandler):
         return user["client_id"]
 
     def api_request(self) -> None:
-        tasks = self.server.tasks
         path, _, search = self.path.partition("?")
         query = {k: v[0] for k, v in parse_qs(search).items()}
         try:
+            self.queue = tasks = self.select_queue()
+            if path == "/v1/federation" and self.command == "GET":
+                self.identity(admin_only=False)
+                if not tasks.federated:
+                    raise ApiError(404, "local_only")
+                with tasks.changed:
+                    peers = peer_urls(tasks.db)
+                self.send_json(200, {"federation_id": tasks.db.federation, "origins": peers}, no_store=True)
+                return
             prompts = path == "/v1/prompts" or path.startswith("/v1/prompts/")
             client = self.identity(admin_only=not prompts)
             if not prompts:
@@ -1557,7 +2199,8 @@ class PolarisHandler(BaseHTTPRequestHandler):
                 self.send_json(code, result, no_store=True)
                 return
             if path == "/v1/prompts" and self.command == "POST":
-                self.send_json(202, tasks.submit(client, self.read_json()), no_store=True)
+                self.send_json(202, tasks.submit(client, self.read_json(), self.headers.get("Idempotency-Key")),
+                               no_store=True)
                 return
             if path == "/v1/prompts" and self.command == "GET":
                 result = tasks.list_tasks(client, query)
@@ -1588,14 +2231,14 @@ class PolarisHandler(BaseHTTPRequestHandler):
         operation = re.fullmatch(r"/v1/stars/([A-Za-z0-9_.-]+)/(drain|resume)", path)
         if self.command == "POST" and operation:
             name, action = operation.groups()
-            with self.server.tasks.changed:
+            with self.queue.changed:
                 try:
-                    result = manage_worker(self.server.tasks.db, name, "disable" if action == "drain" else "enable")
+                    result = manage_worker(self.queue.db, name, "disable" if action == "drain" else "enable")
                 except UnknownStar:
                     raise ApiError(404, "paired_star_not_found") from None
-                self.server.tasks.changed.notify_all()
-                self.server.tasks.refresh_slots = True
-                self.server.tasks.wake.set()
+                self.queue.changed.notify_all()
+                self.queue.refresh_slots = True
+                self.queue.wake.set()
                 return 200, result
         if self.command == "POST" and path.startswith("/v1/stars/") and path.endswith("/activate"):
             target = self.read_json()
@@ -1603,19 +2246,21 @@ class PolarisHandler(BaseHTTPRequestHandler):
                 raise ApiError(400, "expected_service_and_model")
             self.identity(admin_only=True)
             star_id = path.removeprefix("/v1/stars/").removesuffix("/activate")
-            node = self.server.tasks.nodes().get(star_id)
+            node = self.queue.nodes().get(star_id)
             if node is None:
                 raise ApiError(404, "star_not_found")
             try:
-                code, reply = self.server.tasks.activate(node, target)
+                code, reply = self.queue.activate(node, target)
             except NETWORK_ERRORS:
                 raise ApiError(502, "star_unreachable") from None
-            self.server.tasks.refresh_slots = True
-            self.server.tasks.wake.set()
+            self.queue.refresh_slots = True
+            self.queue.wake.set()
             return code, reply
         if path.startswith("/v1/stars/") and self.command in ("PUT", "DELETE"):
+            if self.queue.federated:
+                raise ApiError(409, "federation_requires_paired_stars")
             star_id = path.removeprefix("/v1/stars/")
-            if isinstance(self.server.tasks.nodes().get(star_id), PullStar):
+            if isinstance(self.queue.nodes().get(star_id), PullStar):
                 raise ApiError(409, "use_local_worker_management")
             if not STAR_ID.fullmatch(star_id):
                 raise ApiError(400, "invalid_star_id")
@@ -1633,17 +2278,17 @@ class PolarisHandler(BaseHTTPRequestHandler):
                 raise ApiError(404, "star_not_found") from None
             except ValueError:
                 raise ApiError(500, "invalid_registry") from None
-            self.server.tasks.wake.set()
+            self.queue.wake.set()
             return 200, asdict(star) if star else {"star_id": star_id, "status": "deleted"}
         if path == "/v1/stats" and self.command == "GET":
             # Use a separate WAL reader so reports do not block dispatch and polling.
-            with closing(sqlite3.connect(self.server.registry.with_name("polaris.db"))) as db:
-                db.row_factory = sqlite3.Row
+            with closing(open_database(self.server.registry.with_name("polaris.db"),
+                                       federated=self.queue.federated)) as db:
                 return 200, statistics(db, query.get("since"), query.get("until"))
         if path != "/v1/users" and not path.startswith("/v1/users/"):
             raise ApiError(404, "route_not_found")
         data = self.read_json() if self.command in ("POST", "PATCH") else {}
-        tasks = self.server.tasks
+        tasks = self.queue
         with tasks.changed:
             self.identity(admin_only=True)
             if path == "/v1/users":
@@ -1663,18 +2308,18 @@ class PolarisHandler(BaseHTTPRequestHandler):
 
     def star_registry(self, include_probe: bool) -> dict:
         try:
-            stars = list(self.server.tasks.nodes().values())
+            stars = list(self.queue.nodes().values())
         except (OSError, ValueError, RecursionError):
             raise ApiError(500, "invalid_registry") from None
-        with self.server.tasks.changed:
-            workers = {r["star_id"]: worker_view(r) for r in self.server.tasks.db.execute("SELECT * FROM workers")}
+        with self.queue.changed:
+            workers = {r["star_id"]: worker_view(r) for r in self.queue.db.execute("SELECT * FROM workers")}
         nodes = [workers.get(star.star_id, asdict(star)) for star in stars]
         if stars and include_probe:
             probe = self.server.probe
             if probe is None and not workers:
                 raise ApiError(503, "star_token_not_configured")
             with ThreadPoolExecutor(max_workers=min(8, len(stars))) as executor:
-                for node, status in zip(nodes, executor.map(self.server.tasks.inspect_node, stars), strict=True):
+                for node, status in zip(nodes, executor.map(self.queue.inspect_node, stars), strict=True):
                     node["probe"] = status
         return {"stars": nodes}
 
@@ -1688,6 +2333,16 @@ class PolarisHandler(BaseHTTPRequestHandler):
         self.api_request()
 
     def do_GET(self) -> None:
+        if self.path == "/v1/federation/health":
+            try:
+                if self.server.shared is None:
+                    raise ValueError
+                with self.server.shared.changed:
+                    self.server.shared.db.check_member()
+                self.send_json(200, {"status": "ok"})
+            except (sqlite3.Error, ValueError):
+                self.send_json(503, {"status": "unavailable"})
+            return
         if self.path.partition("?")[0] == "/v1/privacy":
             self.send_json(200, {"notice": PRIVACY_NOTICE})
             return
@@ -1697,8 +2352,8 @@ class PolarisHandler(BaseHTTPRequestHandler):
         self.api_request()
 
     def worker_request(self, path: str) -> None:
-        tasks = self.server.tasks
         try:
+            self.queue = tasks = self.select_queue()
             if self.server.tls is None and not ipaddress.ip_address(self.client_address[0]).is_loopback:
                 raise ApiError(403, "https_required")
             opening = path == "/v1/worker/pair"
@@ -1719,6 +2374,9 @@ class PolarisHandler(BaseHTTPRequestHandler):
                 tasks.wake.set()
             else:
                 raise ApiError(404, "route_not_found")
+            if tasks.federated and not opening:
+                with tasks.changed:
+                    reply.update(federation_id=tasks.db.federation, origins=peer_urls(tasks.db))
             self.send_json(200, reply, no_store=True)
         except ApiError as exc:
             self.send_json(exc.status, {"error": exc.code})
@@ -1873,11 +2531,79 @@ def show_log(directory: Path, name: str, lines: int) -> None:
         print("".join(deque(stream, maxlen=lines)), end="")
 
 
+def federated_request(origins: list[str], key: str, *, payload: dict | None = None,
+                      task_id: str | None = None, request_key: str | None = None,
+                      tls: ssl.SSLContext | None = None) -> dict:
+    """Retry the same logical operation only against explicitly trusted endpoints."""
+    if not key.startswith("fed.") or not origins:
+        raise ValueError("use a federated API_KEY and at least one trusted --origin")
+    if task_id:
+        path = "/v1/prompts/" + str(UUID(task_id))
+        method, body = "GET", None
+    else:
+        if not isinstance(payload, dict) or payload.get("visibility") != "federated":
+            raise ValueError("read a JSON object with explicit federated visibility from stdin")
+        if not request_key:
+            raise ValueError("set a unique --request-key for this prompt and reuse it for retries")
+        path = "/v1/prompts"
+        method, body = "POST", json.dumps(payload, allow_nan=False).encode()
+    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+    if request_key:
+        headers["Idempotency-Key"] = request_key
+    context = tls or ssl.create_default_context()
+    for origin in origins:
+        url = urlsplit(public_origin(origin))
+        assert url.hostname
+        connection = http.client.HTTPSConnection(url.hostname, url.port, timeout=8, context=context)
+        try:
+            connection.request(method, path, body=body, headers=headers)
+            with connection.getresponse() as response:
+                if response.status >= 500 or response.status == 408:
+                    continue
+                if response.status not in (200, 202):
+                    raise ApiError(response.status, f"request rejected (HTTP {response.status})")
+                result = json.loads(response.read(40_000_000))
+                if not isinstance(result, dict) or result.get("visibility") != "federated":
+                    raise ValueError("unexpected response from federation")
+                return result
+        except (OSError, http.client.HTTPException):
+            continue
+        finally:
+            connection.close()
+    raise ValueError("federation unavailable. Retry with the same request key or task ID")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Manage Polaris, Star nodes, users and prompt statistics")
     parser.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY, help="Path to stars.json")
+    parser.add_argument("--federated", action="store_true", help="Manage shared users and paired Stars")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("privacy", help="Display the data handling notice")
+    request = commands.add_parser("request", help="Submit or retrieve a federated job with automatic HTTPS failover")
+    request.add_argument("--origin", action="append", required=True, help="Trusted HTTPS origin (repeatable)")
+    request.add_argument("--ca-bundle")
+    operation = request.add_mutually_exclusive_group(required=True)
+    operation.add_argument("--request-key")
+    operation.add_argument("--task-id")
+    database = commands.add_parser("database", help="Configure PostgreSQL (--init is an alias for database init)")
+    operations = database.add_subparsers(dest="action", required=True)
+    for action in ("init", "migrate"):
+        config = operations.add_parser(action)
+        config.add_argument("--dsn-file", type=Path, help="Existing database credentials instead of Docker")
+        config.add_argument("--port", type=int, default=5432)
+    operations.add_parser("status")
+    fed = commands.add_parser("federation", help="Manage a replicated PostgreSQL federation")
+    operations = fed.add_subparsers(dest="action", required=True)
+    for action in ("create", "join"):
+        config = operations.add_parser(action)
+        if action == "create":
+            config.add_argument("name")
+        config.add_argument("--url", required=True, help="This Polaris HTTPS origin")
+        config.add_argument("--dsn-file", type=Path, required=True, help="Private connection file for the HA database")
+    for action in ("pair", "status", "sync", "verify", "leave"):
+        operations.add_parser(action)
+    operations.add_parser("remove").add_argument("node_id")
+    operations.add_parser("events").add_argument("--after", type=int, default=0)
     logs = commands.add_parser("logs", help="Show recent local diagnostic events")
     logs.add_argument("source", choices=("runtime", "install"), nargs="?", default="runtime")
     logs.add_argument("--lines", type=int, default=80)
@@ -1941,10 +2667,36 @@ def main() -> None:
     enroll = actions.add_parser("enroll", help="Issue a Star enrollment code valid for 15 minutes")
     enroll.add_argument("star_id")
 
-    args = parser.parse_args()
+    argv = sys.argv[1:]
+    if argv[:1] == ["--init"]:
+        argv[:1] = ["database", "init"]
+    args = parser.parse_args(argv)
     try:
         registry = args.registry.resolve()
-        if args.command == "privacy":
+        if args.federated and (args.command not in ("users", "keys", "stats", "stars")
+                               or getattr(args, "action", "") in ("set", "enroll")):
+            parser.error("use --federated with users, keys, stats or paired Star management")
+        if args.command == "request":
+            result = federated_request(args.origin, token_from_env("API_KEY") or "",
+                                       payload=None if args.task_id else json.load(sys.stdin), task_id=args.task_id,
+                                       request_key=args.request_key, tls=ssl.create_default_context(cafile=args.ca_bundle))
+            print(json.dumps(result))
+        elif args.command == "database":
+            os.umask(0o077)
+            if args.action == "status":
+                configured = (registry.parent / "postgres.dsn").is_file()
+                if configured:
+                    with closing(open_database(registry.with_name("polaris.db"))) as db:
+                        print(json.dumps({"engine": "postgresql", "node_id": db.node,
+                                          "version": db.execute("SHOW server_version").fetchone()[0]}))
+                else:
+                    print(json.dumps({"engine": "sqlite", "legacy": True}))
+            else:
+                setup_postgres(registry.parent, args.dsn_file, args.port)
+        elif args.command == "federation":
+            os.umask(0o077)
+            print(json.dumps(federation_command(registry.parent, args), indent=2, default=str))
+        elif args.command == "privacy":
             print(PRIVACY_NOTICE)
         elif args.command == "logs":
             show_log(registry.parent, "polaris" if args.source == "runtime" else "polaris-install", args.lines)
@@ -1953,7 +2705,7 @@ def main() -> None:
             configure_log(registry.parent, "polaris")
             start_server(args, registry)
         elif args.command in ("users", "keys", "stats"):
-            with closing(open_database(registry.with_name("polaris.db"))) as db:
+            with closing(open_database(registry.with_name("polaris.db"), federated=args.federated)) as db:
                 result = user_command(db, args)
             if args.command == "keys" and args.action == "revoke":
                 print("Client key revoked")
@@ -1965,12 +2717,13 @@ def main() -> None:
             CertificateAuthority(DEFAULT_REGISTRY.parent).require_keys()
             print(EnrollmentStore(registry).issue_code(args.star_id))
         else:
-            with closing(open_database(registry.with_name("polaris.db"))) as db:
+            with closing(open_database(registry.with_name("polaris.db"), federated=args.federated)) as db:
                 paired = {r["star_id"]: worker_view(r) for r in db.execute("SELECT * FROM workers")}
                 if args.action == "pair":
                     pairing_cli(db)
                 elif args.action == "list":
-                    entries = [asdict(s) for s in load_registry(registry).values() if s.star_id not in paired]
+                    entries = [] if args.federated else [
+                        asdict(s) for s in load_registry(registry).values() if s.star_id not in paired]
                     print(json.dumps({"stars": entries + list(paired.values())}, indent=2))
                 elif args.action == "set":
                     if args.star_id in paired:
@@ -1978,13 +2731,15 @@ def main() -> None:
                     star = Star(args.star_id, args.ip, args.port, args.scheme)
                     update_registry(registry, star.star_id, star)
                     print(f"Saved node {star.star_id} to {registry}")
-                elif args.action == "remove" and args.star_id not in paired:
+                elif args.action == "remove" and args.star_id not in paired and not args.federated:
                     update_registry(registry, args.star_id, None)
                     print(f"Removed node {args.star_id} from {registry}")
                 else:
                     print(json.dumps(manage_worker(db, args.star_id, args.action), indent=2))
     except (KeyboardInterrupt, EOFError):
         parser.exit(1, "Operation cancelled.\n")
+    except subprocess.CalledProcessError as exc:
+        parser.exit(1, f"Polaris: setup command failed (exit {exc.returncode})\n")
     except (ApiError, OSError, ValueError, RecursionError, sqlite3.Error) as exc:
         if args.command == "serve":
             LOG.error("event=startup_failed error=%s errno=%s", type(exc).__name__, getattr(exc, "errno", None))

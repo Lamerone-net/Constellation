@@ -1,0 +1,41 @@
+scope: constellation
+restapi:
+  listen: 0.0.0.0:8008
+etcd3:
+  hosts: e1:2379,e2:2379,e3:2379
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 5
+    retry_timeout: 8
+    synchronous_mode: quorum
+    synchronous_mode_strict: true
+    synchronous_node_count: 1
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        synchronous_commit: remote_apply
+        wal_level: replica
+        wal_keep_size: 128MB
+        max_slot_wal_keep_size: 1GB
+        password_encryption: scram-sha-256
+  initdb:
+    - encoding: UTF8
+    - data-checksums
+  pg_hba:
+    - local all all trust
+    - host replication replicator 0.0.0.0/0 scram-sha-256
+    - host all all 0.0.0.0/0 scram-sha-256
+postgresql:
+  listen: 0.0.0.0:5432
+  bin_dir: /usr/lib/postgresql/18/bin
+  data_dir: /var/lib/postgresql/patroni/data
+  pgpass: /tmp/pgpass
+  authentication:
+    superuser:
+      username: postgres
+    replication:
+      username: replicator
+  parameters:
+    unix_socket_directories: /tmp
