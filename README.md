@@ -46,6 +46,19 @@ Automatic switching uses optional local systemd profiles. ComfyUI loads weights 
 
 Open **`https://polaris.example.org/status`** in a browser. Polaris serves the same read-only page at `/` and a JSON snapshot at `/v1/public/status`. All three routes work without credentials on the existing listener. The page refreshes every 15 seconds and public requests share a five-second cache. Use `serve --no-public-status` to turn off the public view. Existing installations also get the public routes when upgraded.
 
+These screenshots use simulated data from two Polaris gateways and four Stars. In the desktop view, three tasks are running and eight are waiting.
+
+![Desktop federation status with both gateways online and three of six slots in use](docs/images/status-desktop.png)
+
+<details>
+<summary>Mobile view when a Star goes offline</summary>
+
+The federation reports degraded service. Star 04 stays visible, but its slot drops out of the available capacity and its old readings disappear.
+
+<img src="docs/images/status-mobile.png" width="360" alt="Mobile status showing Star 04 offline and three of five slots in use">
+
+</details>
+
 ```sh
 curl -fsS https://polaris.example.org/v1/public/status
 ```
