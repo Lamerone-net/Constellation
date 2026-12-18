@@ -114,6 +114,116 @@ def fleet(tmp_path):
             cluster.stop(server)
 
 
+def public_get(api, path, headers=None, status=200):
+    connection = http.client.HTTPConnection(*api.server_address, timeout=5)
+    try:
+        connection.request("GET", path, headers=headers or {})
+        with connection.getresponse() as response:
+            assert response.status == status
+            assert "Python" not in response.getheader("Server")
+            assert response.getheader("Cache-Control") == "no-store"
+            assert "default-src 'none'" in response.getheader("Content-Security-Policy")
+            return response.read().decode()
+    finally:
+        connection.close()
+
+
+def test_public_status_redaction_and_cache(fleet, monkeypatch):
+    fleet.node("private-node", delay=15)
+    api = fleet.central()
+    path = fleet.submit("private-prompt", metadata={"secret": "private-metadata"})
+    until(lambda: fleet.read(path)["status"] == "running")
+    token = "b" * 64
+    pair_test_worker(fleet, token, name="private-pull")
+    request(api, "POST", "/v1/worker/confirm", token, {"code": "11223344"})
+    raw = {"status": "ready", "slots_total": 3, "slots_busy": 1, "service": "mock",
+           "models": ["private-model"], "types": ["llm"], "state": "private-state",
+           "jobs": [{"task_id": "private-id", "text": "<script>private-output</script>"}],
+           "load": {"cpu_percent": 37.6, "ram_percent": 67, "cpu_count": 123,
+                    "gpus": [{"busy_percent": 23}, {"busy_percent": 91, "name": "private-gpu"}]}}
+    request(api, "POST", "/v1/worker/poll", token, {"inventory": raw, "wait": False})
+    original = polaris.public_snapshot
+    calls = []
+
+    def observe(queue):
+        calls.append(True)
+        return original(queue)
+
+    monkeypatch.setattr(polaris, "public_snapshot", observe)
+    headers = {"Authorization": "Bearer admin", "X-Constellation-Visibility": "federated"}
+    html = public_get(api, "/")
+    assert html == public_get(api, "/status?probe=true&include_raw=true", headers)
+    assert "Local network status" in html and "Star 02" in html
+    payload = public_get(api, "/v1/public/status?full=true&probe=true", headers)
+    assert calls == [True]
+    for secret in ("private-", "alpha", "127.0.0.1", "internal", token, fleet.client, path.split("/")[-1],
+                   "<script>", "client_id", "task_id", "hostname", "api_key"):
+        assert secret not in html + payload
+    data = json.loads(payload)
+    assert data["scope"] == "local" and data["status"] == "online"
+    assert data["queue"] == {"active": 1, "queued": 0}
+    assert data["slots"] == {"busy": 2, "total": 4}
+    assert data["stars"][1] == {"label": "Star 02", "status": "active", "slots_total": 3, "slots_busy": 1,
+                                "cpu_percent": 40, "ram_percent": 65, "gpu_percent": 90}
+    with api.tasks.changed, api.tasks.db as db:
+        db.execute("UPDATE workers SET last_seen=?", (time.time() - 70,))
+    api.status_expires = 0
+    stale = json.loads(public_get(api, "/v1/public/status"))
+    assert stale["status"] == "degraded"
+    offline = stale["stars"][1]
+    assert offline["status"] == "offline" and offline["cpu_percent"] is None and offline["slots_total"] == 0
+    with api.tasks.changed:
+        polaris.manage_worker(api.tasks.db, "private-pull", "disable")
+        assert polaris.public_snapshot(api.tasks)["stars"][1]["status"] == "disabled"
+        polaris.manage_worker(api.tasks.db, "private-pull", "revoke")
+        assert len(polaris.public_snapshot(api.tasks)["stars"]) == 1
+    request(api, "GET", "/v1/stars", "", expected=401)
+    request(api, "GET", "/v1/users", "", expected=401)
+    request(api, "GET", "/v1/stats", "", expected=401)
+
+
+def test_public_status_missing_federation_never_falls_back(fleet):
+    fleet.node("private-local")
+    (fleet.path / "federation.json").write_text("{}")
+    api = fleet.central()
+    data = json.loads(public_get(api, "/v1/public/status", status=503))
+    assert data["scope"] == "federation" and data["status"] == "unavailable"
+    assert "stars" not in data and "queue" not in data
+    html = public_get(api, "/status", status=503)
+    assert "temporarily unavailable" in html and "Star 01" not in html
+    request(api, "GET", "/v1/health", "")
+
+
+def test_public_status_opt_out_and_invalid_metrics(fleet):
+    api = fleet.central(public_status=False)
+    for path in ("/", "/status", "/status/", "/v1/public/status"):
+        request(api, "GET", path, "", expected=404)
+    request(api, "GET", "/v1/health", "")
+    item = polaris.public_worker(1, "online", {"status": "ready", "slots_total": "private", "slots_busy": True,
+                                "load": {"cpu_percent": float("nan"), "ram_percent": True,
+                                         "gpus": [0, {"busy_percent": 101}]}}, 0)
+    assert item["status"] == "unavailable" and item["slots_total"] == 0
+    assert item["cpu_percent"] is item["ram_percent"] is item["gpu_percent"] is None
+
+
+def test_public_status_concurrent_reads_and_empty_fleet(fleet, monkeypatch):
+    api = fleet.central()
+    original = polaris.public_snapshot
+    calls = []
+
+    def observe(queue):
+        calls.append(True)
+        time.sleep(0.05)
+        return original(queue)
+
+    monkeypatch.setattr(polaris, "public_snapshot", observe)
+    with ThreadPoolExecutor(4) as pool:
+        pages = list(pool.map(lambda _: public_get(api, "/status"), range(12)))
+    assert calls == [True] and len(set(pages)) == 1
+    assert "No Stars registered yet" in pages[0] and "No compute slots" in pages[0]
+
+
+
 def test_correlated_private_logs(fleet, caplog):
     caplog.set_level("INFO")
     fleet.node()

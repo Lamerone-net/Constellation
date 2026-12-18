@@ -2,6 +2,7 @@
 
 import json
 import hashlib
+import http.client
 import os
 import secrets
 import shutil
@@ -251,6 +252,20 @@ def test_https_backup_and_member_handoff(cluster, tmp_path):
         assert client.post("poll", update)["command"] == "idle"
         request = {"prompt": "private text", "visibility": "federated"}
         task = p.federated_request(origins, key, payload=request, request_key="one", tls=trust)
+        p.update_registry(b / "stars.json", "local-only", p.Star("local-only", "127.0.0.1", 8450, "http"))
+        for gateway, listener in ((first, pa), (second, pb)):
+            with closing(http.client.HTTPSConnection("127.0.0.1", listener, context=trust, timeout=10)) as conn:
+                conn.request("GET", "/v1/public/status")
+                with conn.getresponse() as response:
+                    assert response.status == 200
+                    raw = response.read().decode()
+            for secret in (fid, key, token, "remote", "local-only", "127.0.0.1", "private text", task["uuid"]):
+                assert secret not in raw
+            public = json.loads(raw)
+            assert public["scope"] == "federation" and len(public["stars"]) == 1
+            assert len(public["polaris"]) == 2 and sum(g["current"] for g in public["polaris"]) == 1
+            assert sum(g["queued"] + g["active"] for g in public["polaris"]) == 1
+            assert next(g for g in public["polaris"] if g["current"])["queued"] == int(gateway is first)
         first.shutdown()
         first.server_close()
         first = None
@@ -263,7 +278,7 @@ def test_https_backup_and_member_handoff(cluster, tmp_path):
         assert p.federated_request(origins, key, task_id=task["uuid"], tls=trust)["input"] == {"prompt": "private text"}
         assert "private text" not in json.dumps(p.federation_command(b, SimpleNamespace(action="events", after=0)),
                                                  default=str)
-        assert not second.tasks.nodes()
+        assert set(second.tasks.nodes()) == {"local-only"}
     finally:
         for server in (first, second):
             if server:

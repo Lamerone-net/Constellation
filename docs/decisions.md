@@ -82,6 +82,14 @@ Section 12 of the specification lists the information to gather about DS4, Unslo
 
 **Consequences.** A running external job can delay its owner until completion or timeout. Private queues keep their own data. Federation members still trust one another with shared payloads. Validate bursts, owner recovery, quota races, pairing isolation, cancellation, idempotent accounting and restart under [the scheduling contract](sharing.md).
 
+## ADR-010 — Anonymous workload monitoring on the existing Polaris listener
+
+**Accepted 2026-12-18.** Visitors need a federation-wide view without access to the administrative inventory.
+
+**Decision.** Serve a script-free HTML page and an allowlisted JSON projection. Read shared telemetry on every federation gateway and local telemetry only on standalone installations. Use numbered labels, rounded measurements and a short shared cache. Operators may disable public status.
+
+**Consequences.** Observers can infer activity levels. A missing federation yields 503. Check public responses for private values, query and header overrides, stale readings, concurrent refreshes and isolation between local and shared workers.
+
 ## ADR format
 
 Use an `ADR-NNN` title for each decision and include **status and date**, **context**, **decision**, and **consequences**. Link the relevant sections of the specification and identify what to verify if the decision affects the implementation.

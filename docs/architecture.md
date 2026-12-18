@@ -26,6 +26,14 @@ curl -H "Authorization: Bearer $POLARIS_ADMIN_TOKEN" 'http://127.0.0.1:8440/v1/s
 
 `GET /v1/health` checks liveness without authentication. With `?probe=true`, Polaris calls `GET /v1/status` on the configured nodes in parallel. Each record gets a `probe` object with a `status` of `ready`, `unavailable`, or `unreachable`. Ready workers report their service, models, request types and slot counts.
 
+## Public monitoring
+
+Polaris serves HTML and JSON from a single public snapshot cached per process for five seconds. The route runs before credential and scope selection. Neither headers nor query options can expand the response or change its scope. The HTML has no scripts or external resources.
+
+For an enrolled gateway, the shared database supplies member heartbeats, scheduler role, counts by task origin, outstanding reservations and worker telemetry. Reading paired workers directly from stored inventory also works on a gateway that does not own the scheduler lock. A missing connection or failed membership check yields HTTP 503 with no local fallback. Standalone mode uses local counters and paired workers plus the existing direct probe snapshot. Public reads never probe addresses. Direct readings older than a minute are discarded.
+
+The projection numbers nodes, validates numeric bounds, rounds hardware percentages and maps state to fixed labels. It never serializes a worker record, raw inventory, URL, credential or task. See the [operator guide](../README.md#public-status).
+
 ## Star gateway
 
 [`src/star/star.py`](../src/star/star.py) ships as a single file and uses Python 3.11+ with the standard library. Each node runs one engine at a time to stay within its RAM budget. Star forwards native chat routes to DS4, Unsloth Studio or Ollama, including SSE streams. ComfyUI uses queued workflows.

@@ -12,6 +12,12 @@ Local and federated queues use separate Polaris databases, accounts and worker c
 
 An organization may allow another team's Star to process its requests. An operator may also offer a local worker to a federation during idle periods. The two connections share hardware, engine processes and local storage. Star scopes job access to each pairing. The secondary connection sees the active backend, offered capacity and its own job reports. For strict machine isolation use dedicated Stars and disable both lending and borrowing.
 
+## Public operational status
+
+The public page and JSON feed are enabled by default on Polaris. They expose numbered nodes, availability, scheduler role, active and waiting task counts, offered slot usage and rounded CPU, RAM and GPU utilization. Visitors can infer activity patterns, especially on small networks. Labels are for display and can change. They do not identify a client or expose the registered hostname. Public reads do not request new telemetry from a Star.
+
+Federated gateways show only shared work and workers. A standalone gateway shows local activity. To keep even these operational details private, configure `serve --no-public-status` or restrict access at the reverse proxy. See [public status](README.md#public-status).
+
 ## Responsibilities
 
 - **Users** are responsible for choosing an appropriate service, having permission to submit the data, minimizing sensitive content and following applicable rules. Redact unnecessary identifiers, credentials and confidential passages before submitting a request.

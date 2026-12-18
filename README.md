@@ -16,7 +16,7 @@ https://github.com/user-attachments/assets/646e21b0-eebd-41a1-9baa-b123319f4095
 
 **[Queue limits and compute sharing](docs/sharing.md)** · Keep your Stars private, reserve capacity for your team or lend one idle machine to a trusted partner. Polaris compares recent compute use across organizations, users and workload classes. The owner gets first choice when a Star becomes free.
 
-[Install on Linux](#install-on-linux) · [Star setup](#set-up-a-star) · [Diagnostics](#diagnose-an-installation-or-job) · [Send a prompt](#send-a-prompt-through-polaris) · [Configure engine switching](#configure-engine-switching) · [Manage users and statistics](#manage-users-and-statistics)
+[Install on Linux](#install-on-linux) · [Public status](#public-status) · [Star setup](#set-up-a-star) · [Diagnostics](#diagnose-an-installation-or-job) · [Send a prompt](#send-a-prompt-through-polaris) · [Configure engine switching](#configure-engine-switching) · [Manage users and statistics](#manage-users-and-statistics)
 
 ## How it works
 
@@ -41,6 +41,47 @@ Star checks that the current job has finished before changing engines. Polaris w
 | ComfyUI | Image and video workflows | Local workflow, model catalog and queue availability |
 
 Automatic switching uses optional local systemd profiles. ComfyUI loads weights as the workflow runs. Built-in presets transfer supported media to Polaris. Operators of custom workflows manage their own media files.
+
+## Public status
+
+Open **`https://polaris.example.org/status`** in a browser. Polaris serves the same read-only page at `/` and a JSON snapshot at `/v1/public/status`. All three routes work without credentials on the existing listener. The page refreshes every 15 seconds and public requests share a five-second cache. Use `serve --no-public-status` to turn off the public view. Existing installations also get the public routes when upgraded.
+
+```sh
+curl -fsS https://polaris.example.org/v1/public/status
+```
+
+- A federation gateway displays the shared queue, every enabled Polaris and each registered, non-revoked federated Star. Each gateway's counts represent tasks submitted through it. The scheduler can assign them to any eligible Star. A disconnected gateway returns an unavailable page and HTTP 503 instead of exposing local work.
+- A standalone Polaris displays its own queue, outbound Stars and legacy registered workers. Use HTTP only on loopback, for example `http://127.0.0.1:8440/status` with a local HTTP listener. Keep HTTPS for network access.
+- The page shows numbered labels, connection state, slot use and CPU, memory and peak GPU utilization rounded to five percentage points. A dash means no current reading. Occupied slots include reservations and capacity withheld by an idle-sharing worker. Labels can change when membership changes. Offline, unavailable and stale readings do not add capacity.
+- No addresses, real node names, credentials, clients, task identifiers, prompts, model names or results are published. Visitors can still observe fleet size and activity over time. Review the [privacy notice](PRIVACY.md) before opening access.
+
+### Public access behind Nginx
+
+If your virtual host restricts access by IP, keep the current rules for the API. Add [exact locations](https://nginx.org/en/docs/http/ngx_http_core_module.html#location) for the public page and JSON only. The example uses an existing HTTPS backend with a certificate for `polaris.internal.example`. Substitute your verified upstream and CA path. For a loopback-only plaintext backend on the same host, use `http://127.0.0.1:8440` and omit the upstream TLS directives.
+
+```nginx
+# Inside the existing HTTPS server block
+location = /status {
+    allow all;
+    limit_except GET { deny all; }
+    proxy_set_header Authorization "";
+    proxy_ssl_verify on;
+    proxy_ssl_trusted_certificate /etc/nginx/polaris-ca.crt;
+    proxy_ssl_server_name on;
+    proxy_pass https://polaris.internal.example:8440/status;
+}
+location = /v1/public/status {
+    allow all;
+    limit_except GET { deny all; }
+    proxy_set_header Authorization "";
+    proxy_ssl_verify on;
+    proxy_ssl_trusted_certificate /etc/nginx/polaris-ca.crt;
+    proxy_ssl_server_name on;
+    proxy_pass https://polaris.internal.example:8440/v1/public/status;
+}
+```
+
+Check [Nginx access rule inheritance](https://nginx.org/en/docs/http/ngx_http_access_module.html#allow). Validate with `nginx -t` before reloading. From an external network, check that `/status` loads and an anonymous `GET /v1/stars` is still denied.
 
 ## Install on Linux
 

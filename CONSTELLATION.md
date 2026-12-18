@@ -1,7 +1,7 @@
 # Constellation — Project specification
 
 > Reference for developers and AI agents implementing the system.
-> Specification version 0.14 (draft), dated 2026-12-18.
+> Specification version 0.15 (draft), dated 2026-12-18.
 > The deployed scheduler supports outbound workers and a legacy address registry. See [architecture](docs/architecture.md), [federation](docs/federation.md) and [compute sharing](docs/sharing.md).
 
 ---
@@ -42,7 +42,7 @@ Constellation **receives inference requests at a single address and distributes 
 
 - Token streaming (SSE or WebSocket).
 - An OpenAI-compatible endpoint.
-- A web dashboard.
+- An authenticated administration dashboard.
 - Distributed fine-tuning. Version 1 uses Unsloth only for inference.
 - Multi-primary writes during a partition. The optional [federation](docs/federation.md) uses one writable database primary.
 
@@ -263,6 +263,14 @@ Requests and responses use UTF-8 JSON with ISO 8601 UTC timestamps.
 > The initial draft used `/v1/prompt` with a UUID parameter for cancellation and status. The canonical REST route is `/v1/prompts/{task_id}`, which can be documented directly in OpenAPI. The `/v1/prompt?id=<uuid>` compatibility alias is optional.
 
 ### 5.1 Client API
+
+#### Public monitoring
+
+Unauthenticated `GET /`, `GET /status` and `GET /status/` serve HTML. `GET /v1/public/status` returns the same snapshot as JSON. These routes ignore authorization, visibility headers and query parameters. `serve --no-public-status` disables them with HTTP 404. The Star API at `/v1/status` remains private.
+
+The 200 response contains `scope` (local or federation), `status` (online or degraded), `updated_at` (UTC), `queue` (queued and active), `slots` (total and busy), and lists named `polaris` and `stars`. Gateway entries contain a numbered label, current gateway flag, online state, scheduler flag and counts by origin. Dispatched and running tasks count as active. Star entries contain a numbered label, state, slot counts and nullable CPU, RAM and peak GPU percentages rounded to five points. Disabled workers have no offered capacity. Revoked workers and removed members are omitted. Display numbers may change.
+
+The service is degraded when a gateway is offline, no scheduler is visible, no capacity is online or a worker is offline, suspect, unknown or unavailable. Healthy busy capacity still counts. If the selected database is unavailable, the 503 JSON contains only scope, `status: unavailable` and timestamp. A configured federation never falls back to local telemetry. See [public status](README.md#public-status).
 
 #### `GET /v1/info`
 Overall system status.
@@ -818,7 +826,7 @@ Confirm these details before using them to guide implementation or deployment.
 - **Client callbacks or webhooks** on task completion.
 - **Extended model provisioning** beyond the built-in Star preset catalog.
 - **Batch API** to submit multiple prompts in one request.
-- **Web monitoring dashboard**.
+- **Authenticated administration dashboard** for making configuration changes.
 - **Federation operations** with automated multi-site provisioning and disaster recovery drills.
 - **Jobs beyond inference**, including embeddings, Unsloth fine-tuning, and evaluations.
 - **Per-client quotas** for tokens or tasks per day.
@@ -872,6 +880,7 @@ with httpx.Client(base_url=POLARIS, headers=HEADERS, verify="ca.crt") as c:
 | 0.12 | 2026-12-18 | Confidentiality notice, durable delivery receipts, worker content removal and inline media for managed presets. |
 | 0.13 | 2026-12-18 | PostgreSQL migration, independent local and federated visibility, member invitations, synchronous replication checks, failover and idempotent submissions. See [federation contract](docs/federation.md). |
 | 0.14 | 2026-12-18 | Admission limits, weighted scheduling, organization ownership, opt-in idle sharing, privacy boundaries, measured compute and simulated credits. See [sharing contract](docs/sharing.md). |
+| 0.15 | 2026-12-18 | Public HTML and JSON status for standalone and federated Polaris, numbered node labels and aggregate workload reporting. |
 | 0.8 | 2026-12-18 | User management, roles, time windows, cumulative request limits, admin registry updates and usage statistics. |
 | 0.7 | 2026-12-18 | Persistent queue and jobs, UUID and timestamp aliases, typed requests, automatic first-free routing, polling and individual client keys. |
 | 0.6 | 2026-12-11 | Polaris-managed certificate authority and one-time HTTPS enrollment for Stars. |

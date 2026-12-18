@@ -33,7 +33,7 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from threading import Condition, Event, Thread
+from threading import Condition, Event, Lock, Thread
 from typing import Any, Callable, TypeVar
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
@@ -1386,14 +1386,16 @@ def fingerprint(binding: str) -> str:
     return "-".join(binding[i:i + 4].upper() for i in range(0, 12, 4))
 
 
+def worker_connection(seen: float | None, enabled: bool) -> str:
+    if not enabled:
+        return "disabled"
+    age = time.time() - seen if seen else float("inf")
+    return "offline" if age >= 60 else "suspect" if age >= 30 else "online"
+
+
 def worker_view(row: sqlite3.Row) -> dict:
     seen = row["last_seen"]
-    age = time.time() - seen if seen else float("inf")
-    state = "offline" if age >= 60 else "suspect" if age >= 30 else "online"
-    if not row["digest"]:
-        state = "revoked"
-    elif not row["enabled"]:
-        state = "disabled"
+    state = worker_connection(seen, bool(row["enabled"])) if row["digest"] else "revoked"
     return {"star_id": row["star_id"], "mode": "pull", "connection": state,
             "last_seen": datetime.fromtimestamp(seen, UTC).isoformat() if seen else None}
 
@@ -1656,6 +1658,7 @@ class TaskQueue:
         self.offline_after = offline_after
         self.last_poll: dict[tuple[str, str], float] = {}
         self.snapshot: dict[Star, dict] = {}
+        self.snapshot_time = float("-inf")
         self.switch_backoff: dict[tuple[Star, str, str], float] = {}
         self.refresh_slots = False
         self.idle_since: dict[str, float] = {}
@@ -2115,6 +2118,7 @@ class TaskQueue:
                         previous = self.snapshot
                         self.refresh_slots = False
                         self.snapshot = dict(zip(stars.values(), pool.map(self.inspect_node, stars.values()), strict=True))
+                        self.snapshot_time = time.monotonic()
                         for star, info in self.snapshot.items():
                             if info.get("status") == "ready" and not info.get("slots_busy"):
                                 self.idle_since.setdefault(star.star_id, time.monotonic())
@@ -2432,13 +2436,232 @@ class TaskQueue:
 
 
 
+def public_percent(value: object) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 100:
+        return round(value / 5) * 5
+    return None
+
+
+def public_worker(number: int, connection: str, info: dict, reserved: int) -> dict:
+    """Only copy bounded numbers and locally defined labels from untrusted inventories."""
+    online = connection == "online"
+    ready = online and info.get("status") == "ready"
+    total, busy = info.get("slots_total", 0), info.get("slots_busy", 0)
+    if not ready or type(total) is not int or type(busy) is not int or not 0 <= busy <= total <= 1_000_000:
+        total = busy = 0
+    busy = min(total, max(busy, reserved))
+    state = connection
+    if online:
+        if info.get("state") == "switching":
+            state = "switching"
+            total = busy = 0
+        elif not total:
+            state = "unavailable"
+        elif info.get("state") == "busy" or busy == total:
+            state = "busy"
+            busy = total
+        else:
+            state = "active" if busy else "idle"
+    load = info.get("load") if online else None
+    load = load if isinstance(load, dict) else {}
+    devices = load.get("gpus")
+    gpu = [public_percent(d.get("busy_percent")) for d in devices if isinstance(d, dict)] if isinstance(devices, list) else []
+    return {"label": f"Star {number:02d}", "status": state, "slots_total": total, "slots_busy": busy,
+            "cpu_percent": public_percent(load.get("cpu_percent")), "ram_percent": public_percent(load.get("ram_percent")),
+            "gpu_percent": max((v for v in gpu if v is not None), default=None)}
+
+
+def public_snapshot(queue: TaskQueue) -> dict:
+    """Read cached worker telemetry only. A follower's scheduler snapshot can be empty."""
+    db = queue.db
+    with queue.changed:
+        if queue.federated:
+            db.check_member()
+            members = db.execute("""SELECT node_id, last_seen > clock_timestamp()-interval '30 seconds',
+                is_scheduler FROM members WHERE enabled=1 ORDER BY node_id""").fetchall()
+            current = db.node
+            origin = "origin_polaris"
+        else:
+            members = [("local", True, True)]
+            current = "local"
+            origin = "'local'"
+        counts = db.execute(f"""SELECT {origin} AS source, status, count(*) FROM tasks
+            WHERE status IN ('queued','dispatched','running') GROUP BY 1,2""").fetchall()
+        reserved = dict(db.execute("""SELECT star_id,count(*) FROM assignments
+            WHERE state IN ('pending','active') GROUP BY star_id"""))
+        workers = db.execute("""SELECT star_id,enabled,last_seen,inventory,command IS NOT NULL AS switching
+            FROM workers WHERE digest IS NOT NULL""").fetchall()
+        direct = {} if queue.federated else load_registry(queue.registry)
+        snapshot = queue.snapshot
+        fresh = time.monotonic() - queue.snapshot_time < 60
+
+    totals: Counter = Counter()
+    by_origin: Counter = Counter()
+    for source, status, count in counts:
+        kind = "queued" if status == "queued" else "active"
+        totals[kind] += count
+        by_origin[source, kind] += count
+    gateways = [{"label": f"Polaris {i:02d}", "current": node == current,
+                 "status": "online" if online else "offline", "scheduler": bool(online and leader),
+                 "queued": by_origin[node, "queued"], "active": by_origin[node, "active"]}
+                for i, (node, online, leader) in enumerate(members, 1)]
+    nodes: dict[str, tuple[str, dict]] = {}
+    for name, star in direct.items():
+        info = snapshot.get(star, {}) if fresh else {}
+        state = "unknown" if not info else "offline" if info.get("status") == "unreachable" else "online"
+        nodes[name] = state, info
+    for row in workers:
+        # Revoked workers were excluded by the query. No key material is loaded.
+        state = worker_connection(row["last_seen"], bool(row["enabled"]))
+        info = {}
+        if state == "online":
+            try:
+                raw = json.loads(row["inventory"] or "{}")
+                if isinstance(raw, dict):
+                    info = raw
+            except (ValueError, RecursionError):
+                pass
+            if row["switching"]:
+                info["state"] = "switching"
+        nodes[row["star_id"]] = state, info
+    stars = [public_worker(i, *nodes[name], reserved.get(name, 0)) for i, name in enumerate(sorted(nodes), 1)]
+    healthy = (any(g["scheduler"] for g in gateways) and all(g["status"] == "online" for g in gateways)
+               and any(s["slots_total"] for s in stars)
+               and all(s["status"] not in ("unknown", "offline", "suspect", "unavailable") for s in stars))
+    return {"scope": "federation" if queue.federated else "local",
+            "updated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "status": "online" if healthy else "degraded",
+            "polaris": gateways, "stars": stars,
+            "queue": {"queued": totals["queued"], "active": totals["active"]},
+            "slots": {"total": sum(s["slots_total"] for s in stars), "busy": sum(s["slots_busy"] for s in stars)}}
+
+
+
+STATUS_STYLE = """
+*{box-sizing:border-box}
+:root{color-scheme:dark;--text:#eff6ff;--dim:#a4b7ce;--line:#263951;--blue:#70dcff;--green:#73e8b3}
+body{margin:0;color:var(--text);background:radial-gradient(ellipse at 70% 0%,#102d48,transparent 58%),#070f1c;
+ font:16px/1.5 system-ui,sans-serif;min-height:100vh;font-variant-numeric:tabular-nums}
+main{width:min(1120px,93%);margin:auto;padding:28px 0 42px}
+header,footer,.title,.brand{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.brand{font-weight:650;font-size:19px;letter-spacing:-.4px}
+svg{color:var(--blue)} header{padding-bottom:22px;border-bottom:1px solid var(--line)}
+h1,h2,p{margin:0}h1{font-size:clamp(30px,5vw,46px);letter-spacing:-1.6px;line-height:1.2}
+.title{margin:36px 0 22px} h2{margin:32px 0 12px;font-size:21px;letter-spacing:-.6px}
+p,small,footer,th{font-size:14px;color:var(--dim)}.title p{margin-top:8px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+article,section{border:1px solid var(--line);border-radius:16px;background:#0d192bed;overflow:hidden}
+article{padding:18px 22px}strong{font-size:34px;display:block;margin-top:8px;letter-spacing:-1px}
+strong small{font-weight:400;font-size:20px;letter-spacing:0}
+article:first-child{border-top:2px solid var(--blue)}article:last-child{border-top:2px solid #bba8ff}
+table{width:100%;border-collapse:collapse;text-align:left;table-layout:fixed}
+td,th{padding:14px 20px;vertical-align:middle}th{font-weight:500;background:#142339}
+td{border-top:1px solid var(--line)}td:first-child{font-weight:600}
+tr:hover td{background:#12223a}td small{font-weight:400;margin-left:10px;color:var(--blue)}
+.tag{font-size:13px;font-weight:600;border-radius:20px;padding:5px 11px;background:#20354b;color:#c1cedf;
+ display:inline-flex;align-items:center;gap:8px;text-transform:capitalize;white-space:nowrap}
+.tag:before{content:"";width:7px;height:7px;background:currentColor;border-radius:100%}
+.online,.idle{color:var(--green);background:#103733}.busy,.active{color:var(--blue);background:#10354d}
+.degraded,.switching,.suspect{color:#ffd58b;background:#3b3024}
+.offline,.unavailable{color:#ffa3af;background:#412437}
+.meter{display:flex;gap:10px;align-items:center;white-space:nowrap}
+progress{display:block;width:52%;height:7px;border:0;border-radius:8px;overflow:hidden;accent-color:var(--blue);background:#2b405b}
+progress::-webkit-progress-bar{background:#2b405b}progress::-webkit-progress-value{background:var(--blue)}
+progress::-moz-progress-bar{background:var(--blue)}
+.empty{padding:24px}.notice{margin:18px 0;color:#ffd58b}
+footer{margin-top:32px;padding-top:20px;border-top:1px solid var(--line)}
+a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}
+@media(max-width:900px){.grid{grid-template-columns:repeat(2,1fr)}td,th{padding:12px 10px}
+td small{display:block;margin:3px 0 0}.meter progress{display:none}}
+@media(max-width:680px){main{padding-top:18px}.title{margin-top:25px}article{padding:14px}.grid{gap:9px}
+strong{font-size:28px}thead{position:absolute;clip-path:inset(100%);width:1px;height:1px;overflow:hidden}
+table,tbody{display:block}tr{display:grid;grid-template-columns:1fr 1fr;padding:12px;gap:12px}
+tr+tr{border-top:1px solid var(--line)}td{display:block;border:0;padding:2px}
+td:nth-child(n+3):before{content:attr(data-label);display:block;color:var(--dim);font-size:13px}
+td:nth-child(2){text-align:right}.meter progress{display:block}.tag{font-size:12px}
+footer{font-size:13px}}
+"""
+
+
+def status_page(data: dict) -> bytes:
+    """Render only the public projection. The browser never receives an admin response."""
+    title = "Federation status" if data["scope"] == "federation" else "Local network status"
+
+    def badge(state: str) -> str:
+        return f'<span class="tag {state}">{state}</span>'
+
+    def table(headers: list[str], rows: list[list[str]], empty: str) -> str:
+        if not rows:
+            return f'<section><p class="empty">{empty}</p></section>'
+        head = "".join(f'<th scope="col">{h}</th>' for h in headers)
+        body = "".join("<tr>" + "".join(f'<td data-label="{h}">{value}</td>'
+                       for h, value in zip(headers, row, strict=True)) + "</tr>" for row in rows)
+        return f'<section><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></section>'
+
+    def meter(value: int | None) -> str:
+        if value is None:
+            return "&mdash;"
+        return (f'<span class="meter"><progress aria-hidden="true" max="100" value="{value}"></progress>'
+                f'{value}%</span>')
+
+    content = '<section><p class="empty">Status temporarily unavailable. Retrying in 15 seconds.</p></section>'
+    if data["status"] != "unavailable":
+        queue, slots = data["queue"], data["slots"]
+        gateways, stars = data["polaris"], data["stars"]
+        connected = sum(row["status"] == "online" for row in gateways)
+        cards = [("Polaris online", connected, len(gateways)), ("Slots in use", slots["busy"], slots["total"]),
+                 ("Active tasks", queue["active"], None), ("Queued tasks", queue["queued"], None)]
+        content = '<div class="grid">'
+        for label, value, total in cards:
+            suffix = "" if total is None else f"<small> / {total}</small>"
+            content += f"<article><p>{label}</p><strong>{value}{suffix}</strong></article>"
+        content += "</div>"
+        if data["status"] == "degraded":
+            reasons = []
+            if connected < len(gateways):
+                reasons.append("A gateway has stopped reporting.")
+            if not any(g["scheduler"] for g in gateways):
+                reasons.append("Waiting for the scheduler.")
+            if not slots["total"]:
+                reasons.append("No compute slots are online.")
+            elif any(s["status"] in ("unknown", "offline", "suspect", "unavailable") for s in stars):
+                reasons.append("Some Stars are unavailable or have stale readings.")
+            content += '<p class="notice">' + " ".join(reasons) + "</p>"
+        content += "<h2>Polaris gateways</h2>"
+        content += table(["Gateway", "Status", "Role", "Active", "Queued"],
+                         [[g["label"] + ("<small>This gateway</small>" if g["current"] else ""), badge(g["status"]),
+                           "Scheduler" if g["scheduler"] else "Gateway", str(g["active"]), str(g["queued"])]
+                          for g in gateways], "No gateways to display.")
+        content += f'<h2>Stars &nbsp;<small>{len(stars)} registered</small></h2>'
+        content += table(["Worker", "Status", "Slots in use", "CPU", "RAM", "GPU"],
+                         [[s["label"], badge(s["status"]),
+                           f'{s["slots_busy"]} / {s["slots_total"]}' if s["slots_total"] else "&mdash;",
+                           meter(s["cpu_percent"]), meter(s["ram_percent"]), meter(s["gpu_percent"])]
+                          for s in stars], "No Stars registered yet.")
+    caption = ("Shared tasks by the gateway that received them." if data["scope"] == "federation"
+               else "Local tasks and worker capacity.")
+    updated = data["updated_at"].replace("T", " ").replace("+00:00", " UTC")
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="15"><title>{title} · Constellation</title><style>{STATUS_STYLE}</style></head>
+<body><main><header><div class="brand"><svg aria-hidden="true" viewBox="0 0 40 40" width="36" height="36">
+<path fill="currentColor" d="M20 0 24 15 40 20 24 24 20 40 16 24 0 20 16 15Z"/>
+<circle cx="20" cy="20" r="14" fill="none" stroke="currentColor" opacity=".55"/></svg>Constellation</div>
+{badge(data["status"])}</header>
+<div class="title"><div><h1>{title}</h1><p>{caption}</p></div><small>{updated}</small></div>
+{content}<footer><span>Anonymous node labels · Resource usage rounded to 5% · GPU shows peak device load</span>
+<span>Refreshes every 15s &nbsp; <a href="/v1/public/status">JSON</a></span></footer>
+</main></body></html>""".encode("utf-8")
+
+
+
 class PolarisServer(ThreadingHTTPServer):
     def __init__(
         self, address: tuple[str, int], registry: Path, admin_token: str,
         probe: NodeProbe | None, tls: ssl.SSLContext | None,
         authority: CertificateAuthority | None, star_token: str | None,
         *, poll_interval: float = 5, queue_timeout: int = 3600, max_queue: int = 10000,
-        max_attempts: int = 3, offline_after: float = 30, rate_limit: int = 30,
+        max_attempts: int = 3, offline_after: float = 30, rate_limit: int = 30, public_status: bool = True,
     ) -> None:
         self.registry = registry
         self.authorization = f"Bearer {admin_token}".encode("ascii")
@@ -2452,6 +2675,10 @@ class PolarisServer(ThreadingHTTPServer):
         self.tasks = TaskQueue(registry, probe, poll_interval, queue_timeout, max_queue, max_attempts,
                                offline_after, rate_limit)
         self.shared: TaskQueue | None = None
+        self.public_status = public_status
+        self.status_lock = Lock()
+        self.status_expires = 0.0
+        self.status_cache: tuple[int, bytes, bytes] = (503, b"", b"")
         self.shutdown_federation = Event()
         self.connector: Thread | None = None
         if (registry.parent / "federation.json").is_file():
@@ -2467,6 +2694,26 @@ class PolarisServer(ThreadingHTTPServer):
                         self.shutdown_federation.wait(5)
             self.connector = Thread(target=connect, daemon=True)
             self.connector.start()
+
+    def public_response(self) -> tuple[int, bytes, bytes]:
+        # A burst of public requests shares both representations and never triggers a Star probe.
+        with self.status_lock:
+            if time.monotonic() < self.status_expires:
+                return self.status_cache
+            federated = self.connector is not None
+            queue = self.shared if federated else self.tasks
+            try:
+                if queue is None:
+                    raise ValueError("connecting")
+                data = public_snapshot(queue)
+                code = 200
+            except (sqlite3.Error, OSError, ValueError, RecursionError, KeyError):
+                code = 503
+                data = {"scope": "federation" if federated else "local", "status": "unavailable",
+                        "updated_at": datetime.now(UTC).isoformat(timespec="seconds")}
+            self.status_cache = code, status_page(data), json.dumps(data, allow_nan=False).encode("utf-8")
+            self.status_expires = time.monotonic() + 5
+            return self.status_cache
 
     def server_close(self) -> None:
         super().server_close()
@@ -2499,6 +2746,28 @@ class PolarisServer(ThreadingHTTPServer):
 class PolarisHandler(BaseHTTPRequestHandler):
     server: PolarisServer
     queue: TaskQueue
+
+    def version_string(self) -> str:
+        return "Polaris"
+
+    def serve_status(self, path: str) -> None:
+        if not self.server.public_status:
+            self.send_json(404, {"error": "route_not_found"})
+            return
+        code, page, payload = self.server.public_response()
+        is_json = path == "/v1/public/status"
+        body = payload if is_json else page
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json" if is_json else "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
+                         "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Robots-Tag", "noindex")
+        self.end_headers()
+        self.wfile.write(body)
 
     def select_queue(self) -> TaskQueue:
         scope = self.headers.get("X-Constellation-Visibility", "local")
@@ -2724,6 +2993,10 @@ class PolarisHandler(BaseHTTPRequestHandler):
         self.api_request()
 
     def do_GET(self) -> None:
+        path = self.path.partition("?")[0]
+        if path in ("/", "/status", "/status/", "/v1/public/status"):
+            self.serve_status(path)
+            return
         if self.path == "/v1/federation/health":
             try:
                 if self.server.shared is None:
@@ -2861,7 +3134,8 @@ def start_server(args: argparse.Namespace, registry: Path) -> None:
     with PolarisServer((args.host, args.port), registry, admin_token, probe, tls, authority, star_token,
                        poll_interval=args.poll_interval, queue_timeout=args.queue_timeout,
                        max_queue=args.max_queue_size, max_attempts=args.max_attempts,
-                       offline_after=args.offline_after, rate_limit=args.rate_limit) as server:
+                       offline_after=args.offline_after, rate_limit=args.rate_limit,
+                       public_status=not args.no_public_status) as server:
         LOG.info("event=listening port=%d tls=%s", args.port, bool(tls))
         try:
             server.serve_forever()
@@ -3015,6 +3289,7 @@ def main() -> None:
     serve = commands.add_parser("serve", help="Start the Polaris API")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8440)
+    serve.add_argument("--no-public-status", action="store_true", help="Disable the public status page and JSON feed")
     serve.add_argument("--tls-cert", help="Polaris PEM certificate")
     serve.add_argument("--tls-key", help="Polaris PEM private key")
     serve.add_argument("--ca-bundle", help="PEM CA bundle for verifying Star certificates")
