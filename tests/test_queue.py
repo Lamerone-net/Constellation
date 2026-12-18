@@ -1,13 +1,16 @@
 """Exercise the queued API over real loopback connections."""
 
 import http.client
+import hashlib
 import json
+import shutil
 import sqlite3
 import ssl
 import subprocess
 import sys
 import time
 from collections import Counter
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
@@ -124,6 +127,182 @@ def test_correlated_private_logs(fleet, caplog):
         assert any(rec.name == logger and task_id in rec.getMessage() and "job_id=" in rec.getMessage()
                    for rec in caplog.records)
     assert "private-" not in caplog.text and fleet.client not in caplog.text
+
+
+def pair_test_worker(fleet, token, name="outbound", code="11223344"):
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    with closing(polaris.open_database(fleet.path / "polaris.db")) as db, db:
+        db.execute("""INSERT OR REPLACE INTO pairing(singleton,window,expires,code_hash)
+                      VALUES (1,'test',?,?)""", (time.time() + 60, hashlib.sha256(code.encode()).hexdigest()))
+    request(fleet.api, "POST", "/v1/worker/pair", "", {"star_id": name, "binding": digest})
+
+
+def pull_node(fleet):
+    server = star.StarServer((HOST, 0), {}, "unused", 5, 1_000_000, TLS, None, 1, 1,
+                             database=fleet.path / "worker.db", mock_delay=0.1, outbound=True)
+    assert server.socket.fileno() == -1
+    return server
+
+
+def poll_worker(fleet, worker, token, update=None):
+    return request(fleet.api, "POST", "/v1/worker/poll", token,
+                   {"inventory": star.worker_inventory(worker), "wait": False, **(update or {})})
+
+
+def test_pairing_binding_limits_and_revoke(fleet):
+    api = fleet.central()
+    token = "a" * 64
+    confirm = "/v1/worker/confirm"
+    request(api, "POST", "/v1/worker/pair", "", {}, 403)
+    pair_test_worker(fleet, token)
+    request(api, "POST", confirm, "b" * 64, {"code": "11223344"}, 403)
+    for _ in range(3):
+        request(api, "POST", confirm, token, {"code": "00000000"}, 403)
+    request(api, "POST", confirm, token, {"code": "11223344"}, 403)
+    pair_test_worker(fleet, token)
+    with api.tasks.changed, api.tasks.db:
+        api.tasks.db.execute("UPDATE pairing SET expires=0")
+    request(api, "POST", confirm, token, {"code": "11223344"}, 403)
+    pair_test_worker(fleet, token)
+    request(api, "POST", confirm, token, {"code": "11223344"})
+    request(api, "POST", confirm, token, {"code": "11223344"}, 403)
+    request(api, "GET", "/v1/stars", token, expected=401)
+    request(api, "POST", "/v1/worker/poll", fleet.client, {}, 401)
+    assert fleet.cli("stars", "disable", "outbound")["connection"] == "disabled"
+    with pull_node(fleet) as worker:
+        assert poll_worker(fleet, worker, token)["command"] == "drain"
+        assert fleet.cli("stars", "enable", "outbound")["connection"] == "online"
+    assert fleet.cli("stars", "revoke", "outbound")["connection"] == "revoked"
+    request(api, "POST", "/v1/worker/poll", token, {}, 401)
+
+
+def test_pull_and_push_replay_and_reconnect(fleet):
+    fleet.node("legacy")
+    api = fleet.central()
+    token = "c" * 64
+    pair_test_worker(fleet, token)
+    request(api, "POST", "/v1/worker/confirm", token, {"code": "11223344"})
+    with pull_node(fleet) as worker:
+        poll_worker(fleet, worker, token)
+        path = fleet.submit("outbound text", target_star="outbound")
+        legacy = fleet.submit("legacy text", target_star="legacy")
+        def receive():
+            reply = poll_worker(fleet, worker, token)
+            return reply if reply["command"] == "execute" else None
+        first = star.worker_update(worker, until(receive))
+        second = star.worker_update(worker, until(receive))
+        assert first["reports"][0]["job_id"] == second["reports"][0]["job_id"]
+        watched = poll_worker(fleet, worker, token, second)
+        assert watched["watch"][0]["task_id"] == path.split("/")[-1]
+        assert fleet.read(legacy, 4)["status"] == "completed"
+        fleet.stop(api)
+        fleet.central()
+        resumed = poll_worker(fleet, worker, token)
+        report = star.worker_update(worker, resumed)
+        poll_worker(fleet, worker, token, report)
+        poll_worker(fleet, worker, token, report)
+        result = fleet.read(path)
+        assert result["status"] == "completed" and result["output"]["text"] == "outbound text"
+        nodes = request(fleet.api, "GET", "/v1/stars?probe=true", "admin")["stars"]
+        assert nodes[1]["mode"] == "pull" and nodes[1]["probe"]["status"] == "ready"
+        assert token not in json.dumps(nodes)
+
+
+def test_pull_only_long_poll_and_cancel(fleet):
+    fleet.probe = None
+    api = fleet.central()
+    token = "d" * 64
+    pair_test_worker(fleet, token)
+    request(api, "POST", "/v1/worker/confirm", token, {"code": "11223344"})
+    with pull_node(fleet) as worker, ThreadPoolExecutor(max_workers=1) as pool:
+        worker.mock_delay = 20
+        future = pool.submit(request, api, "POST", "/v1/worker/poll", token,
+                             {"inventory": star.worker_inventory(worker)})
+        path = fleet.submit()
+        reply = future.result(timeout=5)
+        update = star.worker_update(worker, reply)
+        poll_worker(fleet, worker, token, update)
+        assert request(api, "DELETE", path, fleet.client)["status"] == "cancelled"
+        cancel = poll_worker(fleet, worker, token)
+        assert cancel["command"] == "cancel"
+        poll_worker(fleet, worker, token, star.worker_update(worker, cancel))
+        assert worker.jobs.get(cancel["job_id"], cancel=False)["status"] == "cancelled"
+        assert fleet.read(path)["status"] == "cancelled"
+
+
+@pytest.mark.skipif(not shutil.which("openssl"), reason="requires OpenSSL")
+def test_full_pairing_and_job_over_https(fleet, monkeypatch, caplog):
+    root = fleet.path
+    authority = polaris.CertificateAuthority(root)
+    authority.setup_polaris(HOST)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(root / "polaris.crt", root / "polaris.key")
+    api = fleet.start(polaris.PolarisServer((HOST, 0), fleet.registry, "admin", None, tls, None, None))
+    origin = f"https://{HOST}:{api.server_port}"
+    with pytest.raises(ssl.SSLCertVerificationError):
+        star.WorkerClient(origin, TLS, "x" * 64).post("pair", {})
+    monkeypatch.setattr(polaris.secrets, "randbelow", lambda n: 12345678)
+
+    def answer(prompt):
+        if prompt.startswith("Does this"):
+            return "yes"
+        return origin if "Polaris" in prompt else "tls-worker"
+
+    monkeypatch.setattr("builtins.input", answer)
+    with closing(polaris.open_database(root / "polaris.db")) as db, ThreadPoolExecutor(max_workers=1) as pool:
+        def code(prompt):
+            until(lambda: db.execute("SELECT 1 FROM pairing WHERE code_hash IS NOT NULL").fetchone())
+            return "1234-5678"
+        monkeypatch.setattr(star.getpass, "getpass", code)
+        future = pool.submit(polaris.pairing_cli, db)
+        until(lambda: db.execute("SELECT 1 FROM pairing").fetchone())
+        try:
+            star.pair_star(root, str(authority.cert))
+        finally:
+            if not (root / "pairing.json").exists():
+                with db:
+                    db.execute("DELETE FROM pairing")
+        future.result(timeout=5)
+    config = json.loads((root / "pairing.json").read_text())
+    context = ssl.create_default_context(cafile=config["ca"])
+    client = star.WorkerClient(config["url"], context, config["token"])
+    with pull_node(fleet) as worker:
+        account = api.tasks.authenticate("Bearer " + fleet.client)
+        task = api.tasks.submit(account["client_id"], {"prompt": "private HTTPS test"})
+        update = {}
+        for _ in range(8):
+            reply = client.post("poll", {"inventory": star.worker_inventory(worker), **update, "wait": False})
+            update = star.worker_update(worker, reply)
+            time.sleep(0.1)
+            result = api.tasks.detail(account["client_id"], task["uuid"], 0, True, False, False)
+            if result["status"] == "completed":
+                break
+        assert result["output"]["text"] == "private HTTPS test"
+        assert config["token"] not in caplog.text and "1234-5678" not in caplog.text
+
+
+def test_pull_expiry_and_late_result(fleet):
+    api = fleet.central()
+    token = "e" * 64
+    pair_test_worker(fleet, token)
+    request(api, "POST", "/v1/worker/confirm", token, {"code": "11223344"})
+    with pull_node(fleet) as worker:
+        poll_worker(fleet, worker, token)
+        path = fleet.submit()
+        def receive():
+            reply = poll_worker(fleet, worker, token)
+            return reply if reply["command"] == "execute" else None
+        accepted = star.worker_update(worker, until(receive))
+        watch = poll_worker(fleet, worker, token, accepted)
+        fleet.node("backup")
+        with api.tasks.changed, api.tasks.db:
+            api.tasks.db.execute("UPDATE assignments SET updated_at='2001-01-01T00:00:00+00:00'")
+        api.tasks.wake.set()
+        result = fleet.read(path, wait=5)
+        assert result["output"]["served_by"]["star_id"] == "backup"
+        late = star.worker_update(worker, watch)
+        poll_worker(fleet, worker, token, late)
+        assert fleet.read(path)["output"] == result["output"]
 
 
 def test_keys_and_ownership(fleet):

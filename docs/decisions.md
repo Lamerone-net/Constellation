@@ -50,6 +50,14 @@ Section 12 of the specification lists the information to gather about DS4, Unslo
 
 **Consequences.** Applying presets requires Linux system services and administrator access. Delayed downloads can exceed the queue timeout. Test memory limits, interrupted transfers, manual profile conflicts, log rotation and credential exclusion. Verify actual GPU loading on each hardware family before production use.
 
+## ADR-006 — Outbound Star connections and pairing
+
+**Accepted 2026-12-18.** Workers behind NAT need a registration path without an inbound listener (§§5 and 9).
+
+**Decision.** Share the Polaris HTTPS origin and keep worker authentication separate. Store each paired identity and its token digest in SQLite. Bind an eight-digit one-time code to one pending token digest after local fingerprint verification. Keep legacy address registration available during migration. Reuse the scheduler and persisted task-to-job mapping for both transports.
+
+**Consequences.** A paired Star depends on outbound HTTPS and proxy timeouts. Its last inventory can become stale. Scheduling excludes workers after 30 seconds without an update. A 90-second job lease tolerates transient loss. Verify mixed fleets, lost acknowledgements, cancellation, restart, late results, expiry and revocation.
+
 ## ADR format
 
 Use an `ADR-NNN` title for each decision and include **status and date**, **context**, **decision**, and **consequences**. Link the relevant sections of the specification and identify what to verify if the decision affects the implementation.

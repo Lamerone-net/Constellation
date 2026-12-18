@@ -12,7 +12,9 @@ import argparse
 from collections import deque
 from logging.handlers import RotatingFileHandler
 import copy
+import getpass
 import hashlib
+import secrets
 import hmac
 import http.client
 import ipaddress
@@ -273,6 +275,7 @@ class Engines:
         self.resources = Resources()
         self.load = self.resources.sample()
         self.requested: Profile | None = None
+        self.unloading = False
         self.activation: dict = {}
         self.retry_after: dict[tuple[str, str], float] = {}
         self.wake = Event()
@@ -391,7 +394,23 @@ class Engines:
                    for m in self.services[active.service]["models"])
 
     def busy(self) -> bool:
-        return any(info["busy"] for info in self.services.values())
+        return self.unloading or any(info["busy"] for info in self.services.values())
+
+    def unload(self) -> None:
+        with self.server.jobs.lock:
+            if self.requested or self.busy() or self.server.jobs.busy:
+                raise RequestError(409, "star_busy")
+            self.unloading = True
+        try:
+            for unit in sorted({profile.unit for profile in self.profiles.values()}):
+                if self.systemctl("ActiveState", unit) == "active":
+                    self.systemctl("stop", unit)
+            self.check_ports()
+        finally:
+            with self.server.jobs.lock:
+                self.server.ready_backends = ()
+                self.unloading = False
+            self.wake.set()
 
     def request(self, data: dict) -> dict:
         if set(data) != {"service", "model"} or not all(isinstance(v, str) for v in data.values()):
@@ -734,7 +753,7 @@ class StarServer(ThreadingHTTPServer):
         probe_timeout: int,
         *, database: Path, slots: int = 1, mock_delay: float | None = None,
         vision: bool = False, profiles: dict[tuple[str, str], Profile] | None = None,
-        scope: str = "system", switch_timeout: int = 180,
+        scope: str = "system", switch_timeout: int = 180, outbound: bool = False,
     ) -> None:
         self.backends = backends
         self.initial_profile: Profile | None = None
@@ -756,7 +775,9 @@ class StarServer(ThreadingHTTPServer):
         # http.server uses an IPv4 listener by default.
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
-        super().__init__(address, StarHandler)
+        super().__init__(address, StarHandler, bind_and_activate=not outbound)
+        if outbound:
+            self.socket.close()
         self.jobs = Jobs(database, slots, self)
         self.engines = Engines(self, profiles or {}, scope, switch_timeout)
 
@@ -933,32 +954,8 @@ class StarHandler(BaseHTTPRequestHandler):
         return "multiple_backends_ready" if snapshot else "no_backend_ready"
 
     def send_status(self) -> None:
-        jobs, engines = self.server.jobs, self.server.engines
-        with jobs.lock:
-            busy, snapshot = jobs.busy, self.server.ready_backends
-            active_jobs = jobs.db.execute("""SELECT job_id,task_id,type,service,model,status,started_at
-                FROM jobs WHERE status IN ('accepted','running')""").fetchall()
-            active = snapshot[0] if len(snapshot) == 1 and not engines.requested else None
-            services = list(engines.services.values())
-            kinds = self.server.types
-            if active and active.service in engines.services:
-                kinds = sorted({t for m in engines.services[active.service]["models"] if m["ready"]
-                                for t in m["types"]})
-            elif active:
-                services = [{"name": active.service, "online": True, "busy": False,
-                             "models": [{"id": name, "ready": True, "loaded": True, "types": kinds,
-                                         "managed": False} for name in active.models]}]
-            state = "busy" if busy == jobs.slots or engines.busy() else "available" if busy else "idle"
-            info: dict = {"status": "ready" if active else "unavailable",
-                          "slots_total": jobs.slots, "slots_busy": busy, "services": services,
-                          "service": active.service if active else None, "models": active.models if active else [],
-                          "types": kinds if active else [], "state": state, "load": engines.load,
-                          "activation": engines.activation, "jobs": [dict(row) for row in active_jobs]}
-            if not active:
-                info.update(state="switching" if engines.requested else "degraded",
-                            reason="engine_switching" if engines.requested else self.unavailable_reason(snapshot),
-                            ready_services=[item.service for item in snapshot])
-        self.send_json(200 if active else 503, info)
+        info = worker_inventory(self.server)
+        self.send_json(200 if info["status"] == "ready" else 503, info)
 
     def can_forward(self, path: str) -> bool:
         if self.command == "POST":
@@ -1034,6 +1031,35 @@ class StarHandler(BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
         finally:
             connection.close()
+
+
+def worker_inventory(server: StarServer) -> dict:
+    jobs, engines = server.jobs, server.engines
+    with jobs.lock:
+        busy, snapshot = jobs.busy, server.ready_backends
+        active_jobs = jobs.db.execute("""SELECT job_id,task_id,type,service,model,status,started_at
+            FROM jobs WHERE status IN ('accepted','running')""").fetchall()
+        active = snapshot[0] if len(snapshot) == 1 and not engines.requested else None
+        services = list(engines.services.values())
+        kinds = server.types
+        if active and active.service in engines.services:
+            kinds = sorted({t for m in engines.services[active.service]["models"] if m["ready"]
+                            for t in m["types"]})
+        elif active:
+            services = [{"name": active.service, "online": True, "busy": False,
+                         "models": [{"id": name, "ready": True, "loaded": True, "types": kinds,
+                                     "managed": False} for name in active.models]}]
+        state = "busy" if busy == jobs.slots or engines.busy() else "available" if busy else "idle"
+        info: dict = {"status": "ready" if active else "unavailable",
+                      "slots_total": jobs.slots, "slots_busy": busy, "services": services,
+                      "service": active.service if active else None, "models": active.models if active else [],
+                      "types": kinds if active else [], "state": state, "load": engines.load,
+                      "activation": engines.activation, "jobs": [dict(row) for row in active_jobs]}
+        if not active:
+            info.update(state="switching" if engines.requested else "degraded",
+                        reason="engine_switching" if engines.requested else StarHandler.unavailable_reason(snapshot),
+                        ready_services=[item.service for item in snapshot])
+    return info
 
 
 class RequestError(Exception):
@@ -1687,7 +1713,7 @@ def doctor(root: Path, hw: dict, config: dict) -> list[str]:
         issues.append("Missing /dev/kfd. Check the AMD driver.")
     if hw["disk_gib"] <= RESERVE:
         issues.append("Low disk space.")
-    if not (root / "star.env").is_file() and not os.getenv("POLARIS_TOKEN"):
+    if not (root / "star.env").is_file() and not (root / "pairing.json").is_file() and not os.getenv("POLARIS_TOKEN"):
         issues.append("Run the Star service installer to configure credentials and enrollment.")
     for p in config["profiles"]:
         if p.get("star_preset") and not compatible(CATALOG[p["star_preset"]], hw):
@@ -1709,6 +1735,7 @@ def management(root: Path, args: argparse.Namespace) -> None:
     config = inventory(root)
     if args.status or args.doctor:
         print(f"Star {hw['star']} | {hw['preset']} | disk free {hw['disk_gib']} GiB")
+        print("Transport: outbound HTTPS" if (root / "pairing.json").is_file() else "Transport: inbound API")
         print_inventory(root, config, hw, "engines", False)
         print_inventory(root, config, hw, "models", False)
         if args.doctor:
@@ -1817,6 +1844,150 @@ def add_management(parser: argparse.ArgumentParser) -> None:
             actions.add_parser(action).add_argument("name", choices=sorted(PORTS) if group == "engines" else None)
 
 
+class WorkerClient:
+    def __init__(self, origin: str, tls: ssl.SSLContext, token: str) -> None:
+        self.remote = Backend.from_url(origin, None)
+        if self.remote.scheme != "https" or urlsplit(origin).path.rstrip("/"):
+            raise ValueError("use the Polaris HTTPS origin without a path")
+        self.tls = tls
+        self.token = token
+
+    def post(self, action: str, data: dict) -> dict:
+        connection = self.remote.connect(40, self.tls)
+        headers = {"Content-Type": "application/json"}
+        if action != "pair":
+            headers["Authorization"] = "Bearer " + self.token
+        try:
+            connection.request("POST", "/v1/worker/" + action, json.dumps(data).encode(), headers)
+            with connection.getresponse() as response:
+                raw = response.read(8_000_001)
+                if len(raw) > 8_000_000:
+                    raise ValueError("Polaris response too large")
+                if response.status != 200:
+                    reason = {401: "Star token invalid or revoked", 403: "pairing closed or unauthorized",
+                              409: "pairing busy or Star ID already in use", 413: "check proxy body size"}
+                    raise RequestError(response.status, reason.get(response.status, "Polaris request failed"))
+                reply = json.loads(raw)
+                if not isinstance(reply, dict):
+                    raise ValueError("invalid Polaris response")
+                return reply
+        finally:
+            connection.close()
+
+
+def pair_star(root: Path, ca: str | None) -> None:
+    path = root / "pairing.json"
+    if path.exists() and input("Replace existing pairing? [y/N]: ").lower().strip() not in ("y", "yes"):
+        return
+    origin = input("Polaris HTTPS hostname or URL: ").strip().rstrip("/")
+    if "://" not in origin:
+        origin = "https://" + origin
+    name = input(f"Star name [{socket.gethostname()}]: ").strip() or socket.gethostname()
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}", name):
+        raise ValueError("use a Star name with letters, digits, periods, underscores and hyphens")
+    token = secrets.token_hex(32)
+    binding = hashlib.sha256(token.encode()).hexdigest()
+    client = WorkerClient(origin, ssl.create_default_context(cafile=ca), token)
+    client.post("pair", {"star_id": name, "binding": binding})
+    print("Match this fingerprint on Polaris:", "-".join(binding[i:i+4].upper() for i in range(0, 12, 4)))
+    for attempt in range(3):
+        code = getpass.getpass("Pairing code from Polaris (hidden): ").strip().replace("-", "")
+        try:
+            result = client.post("confirm", {"code": code})
+        except RequestError as exc:
+            if exc.status != 403 or attempt == 2:
+                raise
+            print("Check the code and confirm that pairing is still open.")
+            continue
+        if result.get("status") != "paired" or result.get("star_id") != name:
+            raise ValueError("unexpected pairing response")
+        write_json(path, {"star_id": name, "url": origin, "token": token,
+                          "ca": str(Path(ca).resolve()) if ca else None})
+        LOG.info("event=paired star_id=%s", name)
+        print(f"Paired {name}. Start or restart Star to switch to outbound mode.")
+        return
+
+
+def worker_update(server: StarServer, reply: dict) -> dict:
+    reports: list[dict] = []
+    update: dict = {"reports": reports}
+    jobs = server.jobs
+    for pair in reply.get("watch", []):
+        job_id = pair["job_id"]
+        try:
+            job = jobs.get(job_id, cancel=False)
+            if job["task_id"] != pair["task_id"]:
+                raise RequestError(404, "job_not_found")
+        except RequestError:
+            reports.append({"job_id": job_id, "task_id": pair["task_id"], "status": "missing"})
+            continue
+        reports.append(job)
+        if job["status"] in ("failed", "completed", "cancelled"):
+            # Keep large terminal outputs in separate requests.
+            if any(r.get("output") for r in reports[:-1]):
+                reports.pop()
+    action = reply.get("command")
+    if action == "execute":
+        job = reply["job"]
+        task_id = job["task_id"]
+        if not isinstance(task_id, str) or str(UUID(task_id)) != task_id:
+            raise ValueError("invalid assignment")
+        try:
+            reports.append(jobs.submit(job))
+        except RequestError as exc:
+            reports.append({"task_id": task_id, "status": "rejected", "http": exc.status})
+            LOG.warning("event=job_rejected task_id=%s error=%s", task_id, exc.code)
+            time.sleep(0.5)
+    elif action == "cancel":
+        with jobs.lock:
+            row = jobs.db.execute("SELECT job_id FROM jobs WHERE task_id=?", (reply["task_id"],)).fetchone()
+        if row and reply.get("job_id") in (None, row[0]):
+            jobs.get(row[0], cancel=True)
+        reports.append({"job_id": reply.get("job_id"), "task_id": reply["task_id"],
+                        "status": "cancelled", "unstarted": row is None})
+    elif action in ("activate", "refresh", "unload"):
+        try:
+            if action == "activate":
+                server.engines.request(reply["target"])
+            elif action == "unload":
+                server.engines.unload()
+            else:
+                server.engines.wake.set()
+            update["success"] = True
+        except (RequestError, OSError, subprocess.SubprocessError) as exc:
+            LOG.warning("event=command_rejected command=%s error=%s", action, type(exc).__name__)
+            update["success"] = False
+        update["ack"] = reply["command_id"]
+    elif action not in ("idle", "drain"):
+        raise ValueError("unknown Polaris command")
+    return update
+
+
+def outbound_loop(server: StarServer, client: WorkerClient, stop: Event) -> None:
+    update: dict = {}
+    backoff = 1
+    connected = False
+    while not stop.is_set():
+        try:
+            server.service_actions()
+            reply = client.post("poll", {**update, "inventory": worker_inventory(server)})
+            if not connected:
+                LOG.info("event=worker_connected")
+                connected = True
+            update = worker_update(server, reply)
+            backoff = 1
+        except (RequestError, *PROBE_ERRORS, KeyError) as exc:
+            connected = False
+            if isinstance(exc, RequestError) and exc.status == 401:
+                LOG.error("event=worker_credentials_rejected")
+                stop.wait(60)
+                continue
+            LOG.warning("event=worker_disconnected error=%s http=%s retry_s=%d", type(exc).__name__,
+                        getattr(exc, "status", None), backoff)
+            stop.wait(backoff)
+            backoff = min(30, backoff * 2)
+
+
 def main() -> None:
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="Star worker for DwarfStar4, Unsloth Studio, Ollama and ComfyUI")
@@ -1841,7 +2012,19 @@ def main() -> None:
     parser.add_argument("--mock-delay-ms", type=int, help="Use the test backend with this delay")
     parser.add_argument("--vision", action="store_true", help="Advertise vision for a vision-capable backend")
     add_management(parser)
+    parser.add_argument("--pair", action="store_true", help="Pair with Polaris over outbound HTTPS")
+    parser.add_argument("--pair-ca", help="Optional trusted CA for pairing with a private Polaris origin")
     args = parser.parse_args()
+    if args.pair:
+        if args.dry_run or args.group or args.init:
+            parser.error("run --pair separately")
+        try:
+            configure_log(ROOT, "star-setup")
+            pair_star(ROOT, args.pair_ca)
+        except (RequestError, ValueError, OSError, EOFError, http.client.HTTPException) as exc:
+            LOG.error("event=pairing_failed error=%s http=%s", type(exc).__name__, getattr(exc, "status", None))
+            parser.exit(1, f"Pairing failed: {exc}\n")
+        return
     if args.group or args.init or args.logs or args.detect or args.doctor or args.status:
         if args.group and (args.init or args.logs or args.detect or args.doctor or args.status):
             parser.error("choose a single management command")
@@ -1870,12 +2053,21 @@ def main() -> None:
             "set the port to a value between 1 and 65535. "
             "Timeouts, the payload limit, and the interval must be positive"
         )
-    if bool(args.tls_cert) != bool(args.tls_key) or (not args.tls_cert and not is_loopback(args.host)):
+    pairing_file = ROOT / "pairing.json"
+    if not pairing_file.exists() and (bool(args.tls_cert) != bool(args.tls_key)
+                                      or (not args.tls_cert and not is_loopback(args.host))):
         parser.error("provide --tls-cert and --tls-key to listen outside the loopback interface")
 
     try:
         configure_log(args.db.resolve().parent, "star")
-        token = get_token("POLARIS_TOKEN")
+        client = None
+        if pairing_file.exists():
+            saved = json.loads(pairing_file.read_text(encoding="utf-8"))
+            if (not isinstance(saved, dict) or not isinstance(saved.get("url"), str) or
+                    not isinstance(saved.get("token"), str) or not re.fullmatch("[0-9a-f]{64}", saved["token"])):
+                raise ValueError("invalid pairing.json")
+            client = WorkerClient(saved["url"], ssl.create_default_context(cafile=saved.get("ca")), saved["token"])
+        token = get_token("POLARIS_TOKEN") if not client else secrets.token_hex(32)
         if token is None:
             raise ValueError("set POLARIS_TOKEN")
         backends = {
@@ -1905,7 +2097,7 @@ def main() -> None:
             parser.error("managed engine profiles require local backend URLs")
         upstream_tls = ssl.create_default_context(cafile=args.ca_bundle)
         server_tls = None
-        if args.tls_cert:
+        if args.tls_cert and not client:
             server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             server_tls.load_cert_chain(args.tls_cert, args.tls_key)
     except (ValueError, OSError) as exc:
@@ -1917,15 +2109,20 @@ def main() -> None:
         upstream_tls, server_tls, args.probe_interval, args.probe_timeout,
         database=args.db, slots=args.slots, vision=args.vision,
         profiles=profiles, scope=args.engine_scope, switch_timeout=args.switch_timeout,
+        outbound=client is not None,
         mock_delay=None if args.mock_delay_ms is None else args.mock_delay_ms / 1000,
     ) as server:
         server.initial_profile = next((p for p in profiles.values() if p.preset and p.preset == startup), None)
         stop = Event()
         monitor = Thread(target=server.monitor_backends, args=(stop,), daemon=True, name="backend-monitor")
         monitor.start()
-        LOG.info("event=listening port=%d tls=%s profiles=%d", args.port, bool(server_tls), len(profiles))
         try:
-            server.serve_forever()
+            if client:
+                LOG.info("event=outbound_start profiles=%d", len(profiles))
+                outbound_loop(server, client, stop)
+            else:
+                LOG.info("event=listening port=%d tls=%s profiles=%d", args.port, bool(server_tls), len(profiles))
+                server.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:

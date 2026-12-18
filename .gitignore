@@ -33,6 +33,7 @@ cert.crt
 # Registry and runtime data
 stars.json
 engines.json
+pairing.json
 *.workflow.json
 stars*.json.lock
 .stars*.json.*

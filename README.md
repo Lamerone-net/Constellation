@@ -36,7 +36,7 @@ Automatic switching uses optional local systemd profiles. ComfyUI loads weights 
 
 Install Polaris first. You need Python 3.11+, `wget`, OpenSSL for managed certificates and systemd for service setup. Use the optional [Star wizard](#set-up-a-star) or keep your current inference services.
 
-**Upgrading an existing installation?** Update the Stars first, then Polaris. Run the same commands and keep the existing service settings.
+**Upgrading an existing installation?** Update Polaris first, then migrate one idle Star at a time. See [pairing and migration](#pair-a-star-behind-a-firewall).
 
 ```bash
 # Central server
@@ -48,9 +48,38 @@ installer=$(wget -qO- https://raw.githubusercontent.com/Lamerone-net/Constellati
 
 The installer keeps the executable Python file and all component configuration in `~/constellation`. It creates this directory if needed. Use `--dir /path` to choose another directory, or `--dir .` to install in the current directory. Use `--ref TAG_OR_COMMIT` to select a Python file version. Run the installer again to update the program while preserving the existing configuration and registry.
 
+### Pair a Star behind a firewall
+
+Paired Stars initiate all traffic. Only Polaris needs a reachable HTTPS endpoint. You can mix paired nodes and existing IP-based nodes. New interactive Star installations offer pairing by default. Keep the existing service settings for legacy nodes until you are ready to migrate them.
+
+1. Update Polaris first. Run `./polaris.py stars pair` in the Polaris installation directory while the service is running. The CLI uses the same local registry directory and database as the service. It opens a three-minute window for one pairing request.
+2. On Star run `./star.py --pair` or use the installer's `star --pair` option. Enter the Polaris hostname, for example `polaris.example.org`, and a unique Star name. The default HTTPS port is 443. For a private CA use `./star.py --pair --pair-ca ./cert.crt` and an origin such as `https://192.0.2.10:8440` with a matching certificate.
+3. Compare the fingerprints on the two consoles. Approve only a match. Enter the eight-digit code on Star within 60 seconds. Input is hidden. Three incorrect attempts close the session.
+4. The installer starts the service. If you paired an existing Star directly, restart it when idle with `systemctl restart constellation-star.service`. A successful pairing saves a private `pairing.json` next to `star.py`. Protect it like a password. Only the digest of the Star's random token is stored on Polaris.
+5. Check `./polaris.py stars info worker-01` on Polaris and `./star.py --logs` on Star. Check inventory readiness separately from the connection state.
+
+A paired Star does not listen on port 8450 or require a shared token, a local TLS server certificate or an entry in `stars.json`. Its existing backend credentials still apply. To migrate a registered ID, wait for that node to become idle, stop its service, record its old address, remove its legacy entry with `./polaris.py stars remove worker-01`, then pair it. Keep the other nodes running. Pairing never overwrites an existing ID. To roll back, revoke and remove the pairing on Polaris, move the local pairing file to secure backup, restore the old registry entry and restart the original service with its TLS settings.
+
+```sh
+./polaris.py stars list
+./polaris.py stars info worker-01
+./polaris.py stars disable worker-01
+./polaris.py stars enable worker-01
+./polaris.py stars refresh worker-01
+./polaris.py stars unload worker-01
+./polaris.py stars revoke worker-01
+./polaris.py stars remove worker-01
+```
+
+Disable pauses new work while existing jobs finish. Unload requests a stop of managed units on an idle Star. Revoking a token permanently blocks its use. To pair the same name again, remove the old record after any assignments settle. A replacement pairing on Star does not revoke the previous credential on its old Polaris.
+
+#### Reverse proxy
+
+Allow outbound workers to reach only the three POST routes under `/v1/worker/` through the public HTTPS virtual host. Keep administrator and client routes under their existing access controls. A server-wide IP allowlist can also block remote workers. Configure a separate [Nginx location with its own access rules](https://nginx.org/en/docs/http/ngx_http_access_module.html) for the worker routes. Forward the Authorization header, allow a [read timeout](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_read_timeout) above 25 seconds and set [client_max_body_size](https://nginx.org/en/docs/http/ngx_http_core_module.html#client_max_body_size) to 34m for large reports. Use verified HTTPS to a network upstream or HTTP to a loopback-only Polaris listener on the same host. Rate-limit pairing attempts and keep request bodies and credentials out of proxy logs.
+
 ### Set up a Star
 
-For a new Linux system service, run the installer as root. The optional wizard runs before TLS enrollment. Issue the short-lived enrollment code on Polaris **after** the engine downloads.
+For a new Linux system service, run the installer as root. The optional wizard runs before pairing. Start pairing on Polaris **after** the engine downloads.
 
 ```sh
 installer=$(wget -qO- https://raw.githubusercontent.com/Lamerone-net/Constellation/main/install.sh) && sh -c "$installer" constellation-install star --init
@@ -132,6 +161,8 @@ Request bodies, authorization headers, model replies, enrollment codes and raw p
 
 ### Enroll Stars with the shared CA
 
+This section covers legacy IP-based nodes only. Decline outbound pairing in the interactive installer to use this mode.
+
 During Polaris setup, accept **Use the Polaris CA for HTTPS and Star enrollment**. With OpenSSL installed, this generates the public CA certificate `cert.crt`, its private key `cert.key`, and the HTTPS certificate for Polaris. Keep `cert.key` on Polaris. To enable enrollment on an existing Polaris installation, rerun the installer, choose to replace the service configuration, and accept the CA setup.
 
 If clients use more than one Polaris IP, add the other addresses at **Additional Polaris certificate IPs**. To update the certificate on an existing installation, repeat `--ip` for every required address and restart Polaris. This keeps the same CA and private key.
@@ -159,7 +190,7 @@ Use the same public `cert.crt` for every Star and a separate enrollment code for
 
 In a terminal, the installer prompts for a listen address, port, and component settings. Press Enter to accept each default. It proposes the detected LAN IP and port `8450` for Star or `8440` for Polaris. If you skip managed TLS and use a LAN listener, supply a certificate and key or accept the defaults to generate a self-signed certificate with OpenSSL. The address defaults to loopback when a local IP or TLS setup is unavailable.
 
-The Polaris installer generates `POLARIS_TOKEN` and `POLARIS_ADMIN_TOKEN` in `~/constellation/polaris.env` if they are missing. For a Star that skips enrollment, copy only `POLARIS_TOKEN` into `star.env` or enter it at the installer prompt. If both components share their installation directory, Star can read it from `polaris.env`. An existing token is kept on reinstall unless you enroll the Star with Polaris, which installs that server's shared token. Credential files use permissions `0600`.
+The Polaris installer generates `POLARIS_TOKEN` and `POLARIS_ADMIN_TOKEN` in `~/constellation/polaris.env` if they are missing. For a legacy Star that skips certificate enrollment, supply only `POLARIS_TOKEN` in `star.env` or enter it at the prompt. Paired Stars authenticate using their own `pairing.json`. Credential files use permissions `0600` on Linux.
 
 For existing Stars with self-signed certificates, provide their public certificates in the additional CA bundle when configuring Polaris. The installer combines that bundle with the managed CA. Set `UNSLOTH_API_KEY` for manually managed Studio services. The Studio preset reads its own local CLI key.
 
@@ -248,7 +279,8 @@ Reports cover retained prompts by submission time, grouped by user, Star and req
 
 | Variable | Where to set it | Purpose |
 | --- | --- | --- |
-| `POLARIS_TOKEN` | Polaris and every Star it manages | Generated by Polaris and shared with its Stars. |
+| `POLARIS_TOKEN` | Polaris and legacy Stars | Shared credential for direct connections only. |
+| `pairing.json` | One paired Star | HTTPS origin, individual token, ID and optional CA path. |
 | `POLARIS_ADMIN_TOKEN` | Polaris | Bootstrap access to users, Stars, statistics and all prompt reads. |
 | `API_KEY` | Client | Individual bearer key issued by `polaris.py users create`. |
 | `UNSLOTH_API_KEY` | Star with Unsloth Studio | API key issued by Studio. |

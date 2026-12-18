@@ -1,7 +1,7 @@
 # Constellation — Project specification
 
 > Reference for developers and AI agents implementing the system.
-> Specification version 0.10 (draft), dated 2026-12-18.
+> Specification version 0.11 (draft), dated 2026-12-18.
 > The deployed queue uses the static registry and polling described in [the architecture](docs/architecture.md). Registration, heartbeats, completion events, node draining and aggregate info remain planned.
 
 ---
@@ -74,7 +74,7 @@ Constellation **receives inference requests at a single address and distributes 
   Client ──HTTPS──▶│           POLARIS            │
   (API key)        │                              │
                    │  Client API   (port 8440)    │
-                   │  Star API     (port 8441)    │
+                   │  Worker API   (port 8440)    │
                    │  Scheduler + Queue           │
                    │  DB (SQLite)                 │
                    └───────┬───────────▲──────────┘
@@ -103,7 +103,7 @@ Polaris and Star communicate in both directions on separate ports.
 | Direction | Purpose | Endpoint |
 |---|---|---|
 | Client → Polaris | Submit prompts, check status, and retrieve results | Client API, port 8440 |
-| Star → Polaris | Registration, heartbeats, and completion notifications | Polaris Star API, port 8441 |
+| Star → Polaris | Pairing, inventory, assignments and reports | Polaris HTTPS origin, port 8440 or proxy port 443 |
 | Polaris → Star | Submit jobs, request status and results, and cancel jobs | Star API, port 8450 |
 
 The table gives the default ports. All are configurable.
@@ -361,52 +361,25 @@ Returns `{"status":"ok"}` without authentication for monitoring and reverse prox
 
 ### 5.2 Polaris Star API (used by Stars)
 
-Base URL: `https://<polaris>:8441/v1`
-Authentication uses `Authorization: Bearer <star_token>` (§9).
+Use the Polaris HTTPS origin on the public proxy (typically 443) or directly on 8440. The worker routes use separate credentials. No additional listener is required. This replaces separate registration, heartbeat and event calls for paired workers.
 
-#### `POST /v1/stars/enroll`
+#### `POST /v1/worker/pair`
 
-When managed HTTPS enrollment is enabled, this endpoint accepts a PEM certificate signing request as its body and a one-time bearer code from `polaris.py stars enroll STAR_ID`. The code is valid for 15 minutes and is bound to the Star's registered HTTPS IP address. Polaris specifies that IP in the server certificate and returns JSON with `certificate` and `polaris_token`. A successful issuance consumes the code. See the [installation guide](README.md#enroll-stars-with-the-shared-ca).
+The operator starts `polaris.py stars pair`. For up to 180 seconds Polaris accepts one pending device. Star sends `star_id` and `binding`, the SHA-256 digest of a locally generated random 256-bit bearer token encoded as lowercase hexadecimal. Both consoles display the first twelve hex digits of the digest for comparison. An existing ID returns 409. A closed pairing window returns 403.
 
-#### `POST /v1/stars/register`
-The Star sends this request at startup. Re-registration is idempotent and updates its record.
+#### `POST /v1/worker/confirm`
 
-```json
-{
-  "star_id": "spark-01",
-  "base_url": "https://10.0.0.21:8450",
-  "version": "0.1.0",
-  "hardware": {"vendor": "nvidia", "platform": "dgx-spark", "memory_gb": 128},
-  "slots_total": 2,
-  "services": [ … as in §4.4 … ]
-}
-```
-Response body is `{"accepted": true, "heartbeat_interval_s": 10}`.
+After fingerprint verification the operator issues an eight-digit one-time code. Star submits `{"code":"12345678"}` and authenticates with its new bearer token. Only a token matching the pending digest can confirm the pairing. The code expires after 60 seconds or three incorrect attempts. A successful response contains `star_id` and `status: paired`. Polaris stores the digest and Star writes its private `pairing.json`.
 
-#### `POST /v1/stars/{star_id}/heartbeat`
-The Star sends this request every `heartbeat_interval_s` seconds.
+#### `POST /v1/worker/poll`
 
-```json
-{
-  "slots_busy": 1,
-  "jobs": [{"job_id": "…", "task_id": "…", "status": "running"}],
-  "services": [ … only on changes, such as a model loading or unloading … ],
-  "load": {"gpu_util": 0.93, "mem_used_gb": 71.2}
-}
-```
+Authenticate using the individual Star bearer token. The request includes `inventory` in the same format as §6 status, optional `reports` with task and job IDs, and optional `ack` and `success` for a control command. Idle calls wait up to 25 seconds. Set `wait` to false for an immediate response. A worker is suspect after 30 seconds and offline after 60 seconds without contact. Each active assignment has a 90-second renewable lease, subject to the task timeout.
 
-The response can include commands for the Star, such as `{"commands": [{"type": "cancel", "job_id": "…"}]}`. This fallback delivers cancellations when Polaris cannot reach the Star directly.
+The response carries `command` and a `watch` list of task and job ID pairs. Commands are `idle`, `drain`, `execute` with the §6 job payload, `cancel` with task and optional job ID, `activate` with a local profile target, `refresh`, and `unload`. Star sends job acceptance and subsequent job status or results in later calls. Assignment state survives restarts. Revocation returns 401. Only the authenticated worker's own assignments can be updated.
 
-#### `POST /v1/stars/{star_id}/events`
-Asynchronous notifications from the Star.
+#### `POST /v1/stars/enroll` (legacy)
 
-```json
-{"type": "job_completed", "job_id": "…", "task_id": "…", "status": "completed"}
-```
-Event types are `job_started`, `job_completed`, `job_failed`, and `service_changed`.
-
-#### `POST /v1/stars/{star_id}/deregister`
-Graceful Star shutdown.
+IP-based nodes can still use the 15-minute one-time enrollment code and CSR workflow. See [legacy enrollment](README.md#enroll-stars-with-the-shared-ca).
 
 ---
 
@@ -594,7 +567,7 @@ Delivery is *at least once*. In edge cases such as a network partition, a prompt
 | Channel | Mechanism |
 |---|---|
 | Client → Polaris | Individual bearer keys stored as SHA-256 digests. A `user` sees its own tasks. An `admin` sees all tasks and manages Stars, users and statistics. |
-| Star → Polaris | Per-Star `star_token`. Polaris generates a distinct token for each node at provisioning time. |
+| Star → Polaris | Each paired Star generates its own bearer token. Polaris stores its digest. |
 | Polaris → Star | Polaris `polaris_token`, configured on each Star. This token is required for Polaris requests. |
 
 Key management commands
@@ -619,7 +592,7 @@ python polaris.py stats
 
 The direct Star gateway and the initial Polaris registry use CLI arguments and credentials from the environment. Polaris loads `stars.json` from its own directory or from the path supplied with `--registry`. The file stores `star_id`, `ip`, `port`, and `scheme`. Use `stars set` and `stars remove` to update it. See the [Polaris registry examples](docs/architecture.md#polaris-registry).
 
-On Linux, `install.sh` keeps the program, configuration, and `.service` file in the selected directory, which defaults to `~/constellation`. It links the file into the system unit path for root or the user unit path for other users. Polaris service setup generates the shared `POLARIS_TOKEN` in `polaris.env` when it is missing. Use that token in every `star.env` for the same Polaris. See the [installation guide](README.md#set-up-a-systemd-service).
+On Linux, `install.sh` keeps the program, configuration, and `.service` file in the selected directory, which defaults to `~/constellation`. It links the file into the system unit path for root or the user unit path for other users. The shared `POLARIS_TOKEN` applies only to legacy workers. See the [installation guide](README.md#set-up-a-systemd-service).
 
 The optional [Star wizard](README.md#set-up-a-star) provisions local system services and writes approved profiles to `engines.json`. Deferred downloads are limited to built-in presets selected locally. The activation API and task states remain unchanged. The installer and both programs keep separate rotating [diagnostic logs](README.md#diagnose-an-installation-or-job).
 
@@ -881,6 +854,7 @@ with httpx.Client(base_url=POLARIS, headers=HEADERS, verify="ca.crt") as c:
 |---|---|---|
 | 0.9 | 2026-12-18 | Engine and model inventory, Linux load readings, managed profile switching, load-aware scheduling, Ollama and ComfyUI workers. |
 | 0.10 | 2026-12-18 | Optional Star hardware presets, model provisioning and local installation and runtime diagnostics. |
+| 0.11 | 2026-12-18 | Outbound HTTPS pairing, individual worker tokens, long polling, assignment leases and mixed legacy fleets. |
 | 0.8 | 2026-12-18 | User management, roles, time windows, cumulative request limits, admin registry updates and usage statistics. |
 | 0.7 | 2026-12-18 | Persistent queue and jobs, UUID and timestamp aliases, typed requests, automatic first-free routing, polling and individual client keys. |
 | 0.6 | 2026-12-11 | Polaris-managed certificate authority and one-time HTTPS enrollment for Stars. |

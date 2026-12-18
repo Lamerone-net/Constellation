@@ -3,7 +3,7 @@ set -eu
 
 usage() {
     cat <<'EOF'
-Usage: sh install.sh {polaris|star} [--init] [--dir DIR] [--ref REF | --from REPO] [--service | --no-service] [--service-scope SCOPE]
+Usage: sh install.sh {polaris|star} [--init] [--pair] [--dir DIR] [--ref REF | --from REPO] [--service | --no-service] [--service-scope SCOPE]
 
   --dir DIR      Installation directory (default: $HOME/constellation)
   --ref REF      GitHub branch, tag, or commit (default: main)
@@ -11,6 +11,7 @@ Usage: sh install.sh {polaris|star} [--init] [--dir DIR] [--ref REF | --from REP
   --service              Configure a systemd service even without a terminal
   --no-service           Install the command only
   --init                 Run the Star engine wizard before service setup
+  --pair                 Pair Star with a public Polaris HTTPS endpoint
   --service-scope SCOPE  auto, system, or user (default: auto)
                          With a terminal, service setup runs by default
 EOF
@@ -34,12 +35,14 @@ ref_selected=false
 service_mode=auto
 service_scope=auto
 init=false
+pair=false
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --dir|--prefix|--ref|--from|--service-scope) [ "$#" -ge 2 ] && [ -n "$2" ] || fail "missing value for $1" ;;
         --service) service_mode=yes; shift; continue ;;
         --no-service) service_mode=no; shift; continue ;;
         --init) init=true; shift; continue ;;
+        --pair) pair=true; shift; continue ;;
         -h|--help) usage; exit 0 ;;
         *) fail "unknown option: $1" ;;
     esac
@@ -55,6 +58,9 @@ done
 [ -n "$install_dir" ] || fail 'set HOME or pass --dir'
 if [ "$init" = true ] && [ "$component" != star ]; then
     fail '--init is available for Star only'
+fi
+if [ "$pair" = true ] && [ "$component" != star ]; then
+    fail '--pair is available for Star only'
 fi
 if [ "$init" = true ] && [ "$service_scope" = user ]; then
     fail 'Star presets require the system service scope'
@@ -147,6 +153,18 @@ if [ "$init" = true ]; then
     phase=engines
     install_event started
     "$program" --init
+fi
+
+if [ "$component" = star ] && [ "$pair" = false ] && [ "$service_mode" != no ] && [ -t 0 ] &&
+   [ ! -f "$install_dir/constellation-star.service" ] && [ ! -f "$install_dir/pairing.json" ]; then
+    printf 'Pair with Polaris using outbound HTTPS? (yes/no) [yes]: '
+    read -r answer
+    case "$answer" in ''|y|Y|yes|YES) pair=true ;; esac
+fi
+if [ "$pair" = true ]; then
+    phase=pairing
+    install_event started
+    "$program" --pair
 fi
 
 if [ "$service_mode" = yes ] || { [ "$service_mode" = auto ] && [ -t 0 ]; }; then
@@ -285,7 +303,9 @@ def prepare_credentials(component: str, unit: Path, scope: str) -> bool:
         for name in ("POLARIS_TOKEN", "POLARIS_ADMIN_TOKEN"):
             if not saved.get(name):
                 updates[name] = validate_token(name, os.environ.get(name) or secrets.token_urlsafe(32))
-        print(f"Use POLARIS_TOKEN from {env_file} in every Star's star.env.")
+        print("Use polaris.py stars pair for outbound Stars. Only legacy Stars need POLARIS_TOKEN.")
+    elif (unit.parent / "pairing.json").is_file():
+        return True
     elif not saved.get("POLARIS_TOKEN"):
         token = polaris_token(unit.parent)
         if not token:
@@ -599,6 +619,15 @@ def configure_service(component: str, program: Path, scope: str) -> tuple[Path, 
     replace_legacy = legacy is not None and link.is_file() and not link.is_symlink()
     if (link.exists() or link.is_symlink()) and not (link.is_symlink() and link.resolve() == unit) and not replace_legacy:
         raise ValueError(f"{link} belongs to a different installation")
+
+    if component == "star" and (directory / "pairing.json").is_file():
+        if not env_file.exists():
+            write_config(env_file, "")
+        if not unit.exists():
+            write_unit(unit, target, program, [], env_file)
+        link_service(unit, link, replace_legacy=replace_legacy)
+        print("Using outbound HTTPS. Star will not open a listening port.")
+        return unit, previous_unit
 
     if unit.is_file():
         current = unit.read_text(encoding="utf-8")

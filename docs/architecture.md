@@ -14,7 +14,7 @@ python src/polaris/polaris.py stars remove spark-01
 
 `stars set` adds a node or updates an existing ID. Registry commands replace the JSON file atomically. Polaris rereads the registry on each list request, so updates take effect without restarting it. Network nodes require HTTPS. For a Star running over HTTP on the same host, for example during development, use `stars set local 127.0.0.1 --scheme http`.
 
-The Polaris installer generates `POLARIS_ADMIN_TOKEN` for access to the node list and `POLARIS_TOKEN` for status checks and other Star requests. Use the same `POLARIS_TOKEN` in every `star.env` for this Polaris. For manual setup, pass both tokens to Polaris through the environment and share only `POLARIS_TOKEN` with Stars. Use `serve --ca-bundle` to provide the internal CA when needed. Use `--host`, `--tls-cert`, and `--tls-key` to expose Polaris on the LAN. Each Star certificate must be valid for the configured IP address.
+The Polaris installer generates `POLARIS_ADMIN_TOKEN` for administration and `POLARIS_TOKEN` for legacy IP-based requests. Each legacy Star certificate must be valid for its registered IP. Paired Stars use individual credentials and require no server certificate or address registration.
 
 With managed TLS enabled, Polaris creates `cert.crt` and keeps the CA key `cert.key` in its installation directory. `stars enroll STAR_ID` creates an expiring, single-use code tied to the Star's registered IP. The Star installer trusts the copy of `cert.crt` supplied by the operator, generates its private key locally, and submits a certificate signing request over HTTPS. Polaris signs a certificate for the registered IP and returns it with the shared Star token. Stars share the public CA certificate while keeping distinct server certificates and private keys. See [Star enrollment](../README.md#enroll-stars-with-the-shared-ca) for commands.
 
@@ -61,13 +61,22 @@ The same lock protects engine transitions, queued job admission and direct gener
 ```mermaid
 flowchart LR
     C[Client] -->|HTTPS · client key| P[Polaris]
-    P -->|HTTPS · dispatch, poll, cancel| S[Star]
+    S[Paired Star] -->|HTTPS · heartbeat, long poll, results| P
+    P -->|Direct HTTPS| L[Legacy Star]
     P --- PD[(polaris.db)]
     S --- SD[(star.db)]
     S -->|Chat or workflow| B[Active backend]
 ```
 
-Polaris reads `stars.json` and probes the registered addresses. The current scheduler uses outbound polling. The registration, heartbeat and event listener on port 8441 is planned. Each program owns a SQLite database in WAL mode. Run one instance per database. Polaris stores client key digests, tasks and assignments next to the registry. Star stores jobs beside the program by default, configurable with `--db`.
+Polaris combines IP-based nodes from `stars.json` with outbound workers in `polaris.db`. Each program owns a SQLite database in WAL mode. Run one instance per database. Polaris stores client and worker key digests, tasks and assignments next to the registry. Star stores jobs beside the program by default, configurable with `--db`.
+
+### Outbound transport
+
+[Pairing](../README.md#pair-a-star-behind-a-firewall) uses the regular Polaris HTTPS origin. A local operator opens a single registration window. Star generates its own 256-bit bearer token, submits its digest and displays the same fingerprint as Polaris. The operator verifies the fingerprint before issuing the temporary code. The confirmation binds the token to that worker. Revocation clears its digest.
+
+The worker sends inventory and job reports over `POST /v1/worker/poll`. The response can deliver an assignment, cancellation or local engine request. The scheduler continues to choose the worker. A pending assignment can be delivered repeatedly until the Star returns its job ID. Polaris sends the current task and job IDs on subsequent polls so a reconnecting worker can replay results from its database. Reports renew the 90-second assignment lease. Missing reports trigger the normal timeout and retry rules. A late result cannot replace a completed task.
+
+### Shared scheduler and direct transport
 
 1. The client posts a prompt or chat messages to `/v1/prompts`. Polaris validates the request and commits it before returning HTTP 202. The task UUID appears as both `uuid` and `task_id`.
 2. Polaris scans queued tasks by descending priority and then arrival time. It checks the requested type, service, model, optional target and available capacity before ranking workers. A blocked task leaves other tasks eligible. The default limits are 10,000 waiting tasks and 60 submissions per client per minute.

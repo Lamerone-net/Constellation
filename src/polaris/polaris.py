@@ -326,6 +326,19 @@ class NodeProbe:
     def __call__(self, star: Star) -> dict:
         try:
             status, data = self.request(star, "GET", "/v1/status")
+            return self.normalize(status, data)
+        except ssl.SSLError:
+            return {"status": "unreachable", "reason": "tls_error"}
+        except TimeoutError:
+            return {"status": "unreachable", "reason": "timeout"}
+        except (OSError, http.client.HTTPException):
+            return {"status": "unreachable", "reason": "connection_error"}
+        except (ValueError, RecursionError):
+            return {"status": "unavailable", "reason": "invalid_status_response"}
+
+    @staticmethod
+    def normalize(status: int, data: dict) -> dict:
+        try:
             result: dict = {}
             if status == 503 and data.get("status") == "unavailable":
                 result.update(status="unavailable", reason=data.get("reason"))
@@ -358,12 +371,6 @@ class NodeProbe:
                 if isinstance(data.get(field), expected):
                     result[field] = data[field]
             return result
-        except ssl.SSLError:
-            return {"status": "unreachable", "reason": "tls_error"}
-        except TimeoutError:
-            return {"status": "unreachable", "reason": "timeout"}
-        except (OSError, http.client.HTTPException):
-            return {"status": "unreachable", "reason": "connection_error"}
         except (ValueError, RecursionError):
             return {"status": "unavailable", "reason": "invalid_status_response"}
 
@@ -439,6 +446,15 @@ def open_database(path: Path) -> sqlite3.Connection:
             PRIMARY KEY(task_id, star_id)
         );
         CREATE INDEX IF NOT EXISTS active ON assignments(state, updated_at);
+        CREATE TABLE IF NOT EXISTS workers (
+            star_id TEXT PRIMARY KEY, digest TEXT UNIQUE, enabled INTEGER DEFAULT 1,
+            last_seen REAL, inventory TEXT, command TEXT
+        );
+        CREATE TABLE IF NOT EXISTS pairing (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), window TEXT, expires REAL,
+            star_id TEXT, binding TEXT, code_hash TEXT, failures INTEGER DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS worker_jobs ON assignments(star_id,state);
     """)
     # Serialize the upgrade with concurrent server and CLI starts. Existing keys
     # keep their UUIDs and inherit the number of submissions still on record.
@@ -606,6 +622,142 @@ def task_view(row: sqlite3.Row, full: bool, raw: bool) -> dict:
     return item
 
 
+class PullStar(Star):
+    """Scheduler identity only. Pull nodes never have a dialable backend address."""
+
+    def __init__(self, star_id: str) -> None:
+        super().__init__(star_id, "", 0, "pull")
+
+    def __post_init__(self) -> None:
+        if not STAR_ID.fullmatch(self.star_id):
+            raise ValueError("invalid Star ID")
+
+
+def fingerprint(binding: str) -> str:
+    return "-".join(binding[i:i + 4].upper() for i in range(0, 12, 4))
+
+
+def worker_view(row: sqlite3.Row) -> dict:
+    seen = row["last_seen"]
+    age = time.time() - seen if seen else float("inf")
+    state = "offline" if age >= 60 else "suspect" if age >= 30 else "online"
+    if not row["digest"]:
+        state = "revoked"
+    elif not row["enabled"]:
+        state = "disabled"
+    return {"star_id": row["star_id"], "mode": "pull", "connection": state,
+            "last_seen": datetime.fromtimestamp(seen, UTC).isoformat() if seen else None}
+
+
+def pairing_cli(db: sqlite3.Connection) -> None:
+    window = secrets.token_hex(16)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM pairing WHERE expires>?", (time.time(),)).fetchone():
+            raise ValueError("another pairing session is active")
+        db.execute("INSERT OR REPLACE INTO pairing(singleton,window,expires) VALUES (1,?,?)",
+                   (window, time.time() + 180))
+    print("Pairing open for 3 minutes. Run star.py --pair on the worker.", flush=True)
+    try:
+        while True:
+            row = db.execute("SELECT * FROM pairing WHERE window=? AND expires>?", (window, time.time())).fetchone()
+            if not row:
+                raise ValueError("pairing expired or closed")
+            if row["binding"]:
+                break
+            time.sleep(0.5)
+        print(f"Star {row['star_id']}   Fingerprint {fingerprint(row['binding'])}")
+        if input("Does this match the Star console? [y/N]: ").lower().strip() not in ("yes", "y"):
+            raise ValueError("pairing declined")
+        code = f"{secrets.randbelow(100_000_000):08d}"
+        expires = time.time() + 60
+        with db:
+            changed = db.execute("UPDATE pairing SET expires=?,code_hash=? WHERE window=? AND expires>?",
+                                 (expires, hashlib.sha256(code.encode()).hexdigest(), window, time.time()))
+            if not changed.rowcount:
+                raise ValueError("pairing expired")
+        print(f"Pairing code: {code[:4]}-{code[4:]} (60 seconds, 3 attempts)", flush=True)
+        while time.time() < expires:
+            if not db.execute("SELECT 1 FROM pairing WHERE window=?", (window,)).fetchone():
+                if db.execute("SELECT 1 FROM workers WHERE digest=?", (row["binding"],)).fetchone():
+                    print(f"Paired {row['star_id']}")
+                    return
+                raise ValueError("pairing failed")
+            time.sleep(0.5)
+        raise ValueError("pairing expired")
+    finally:
+        with db:
+            db.execute("DELETE FROM pairing WHERE window=?", (window,))
+
+
+def pair_request(db: sqlite3.Connection, registry: Path, data: dict, digest: str | None) -> dict:
+    # The caller holds the queue mutex. BEGIN IMMEDIATE also serializes the local CLI.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT * FROM pairing WHERE expires>?", (time.time(),)).fetchone()
+        if not row:
+            raise ApiError(403, "pairing_closed")
+        if digest is None:
+            name, binding = data.get("star_id"), data.get("binding")
+            if (not isinstance(name, str) or len(name) > 64 or not STAR_ID.fullmatch(name)
+                    or not isinstance(binding, str) or not re.fullmatch("[0-9a-f]{64}", binding)):
+                raise ApiError(400, "invalid_pairing_request")
+            if row["binding"] and (binding != row["binding"] or name != row["star_id"]):
+                raise ApiError(409, "pairing_busy")
+            if name in load_registry(registry) or db.execute("SELECT 1 FROM workers WHERE star_id=?", (name,)).fetchone():
+                raise ApiError(409, "star_id_in_use")
+            db.execute("UPDATE pairing SET star_id=?,binding=?", (name, binding))
+            return {"status": "pending"}
+        if row["binding"] != digest or not row["code_hash"]:
+            raise ApiError(403, "pairing_not_authorized")
+        code = data.get("code")
+        if (isinstance(code, str) and re.fullmatch("[0-9]{8}", code)
+                and hmac.compare_digest(row["code_hash"], hashlib.sha256(code.encode()).hexdigest())):
+            if row["star_id"] in load_registry(registry):
+                raise ApiError(409, "star_id_in_use")
+            db.execute("INSERT INTO workers(star_id,digest) VALUES (?,?)", (row["star_id"], digest))
+            db.execute("DELETE FROM pairing")
+            LOG.info("event=paired star_id=%s", row["star_id"])
+            return {"star_id": row["star_id"], "status": "paired"}
+        db.execute("UPDATE pairing SET failures=failures+1")
+        db.execute("DELETE FROM pairing WHERE failures>=3")
+    raise ApiError(403, "incorrect_pairing_code")
+
+
+def manage_worker(db: sqlite3.Connection, name: str, action: str) -> dict:
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT * FROM workers WHERE star_id=?", (name,)).fetchone()
+        if row is None:
+            raise UnknownStar(f"unknown paired Star: {name}")
+        if action == "remove":
+            if db.execute("SELECT 1 FROM assignments WHERE star_id=? AND state IN ('pending','active')",
+                          (name,)).fetchone():
+                raise ValueError("disable this Star and wait for outstanding work before removing it")
+            db.execute("UPDATE assignments SET state='closed' WHERE star_id=? AND state='cancel'", (name,))
+            db.execute("DELETE FROM workers WHERE star_id=?", (name,))
+            return {"star_id": name, "status": "removed"}
+        if action == "revoke":
+            db.execute("UPDATE workers SET enabled=0,digest=NULL,command=NULL WHERE star_id=?", (name,))
+        elif action in ("disable", "enable"):
+            if not row["digest"]:
+                raise ValueError("revoked credentials cannot be enabled")
+            db.execute("UPDATE workers SET enabled=?, command=NULL WHERE star_id=?", (action == "enable", name))
+        elif action in ("refresh", "unload"):
+            if worker_view(row)["connection"] != "online" or row["command"]:
+                raise ValueError("Star is offline or already has a pending command")
+            if action == "unload" and db.execute("""SELECT 1 FROM assignments WHERE star_id=?
+                    AND state IN ('active','pending')""", (name,)).fetchone():
+                raise ValueError("Star has outstanding work")
+            db.execute("UPDATE workers SET command=? WHERE star_id=?",
+                       (json.dumps(dict(command=action, command_id=str(uuid4()))), name))
+            return {"star_id": name, "command": action, "status": "queued"}
+        result = worker_view(db.execute("SELECT * FROM workers WHERE star_id=?", (name,)).fetchone())
+        if action == "info":
+            result["inventory"] = json.loads(row["inventory"] or "{}")
+        return result
+
+
 class TaskQueue:
     def __init__(self, registry: Path, probe: NodeProbe | None, poll_interval: float,
                  queue_timeout: int, max_queue: int, max_attempts: int, offline_after: float,
@@ -637,6 +789,142 @@ class TaskQueue:
             self.changed.notify_all()
             self.db.close()
 
+    def nodes(self) -> dict[str, Star]:
+        nodes = load_registry(self.registry)
+        with self.changed:
+            for row in self.db.execute("SELECT star_id FROM workers"):
+                nodes[row[0]] = PullStar(row[0])
+        return nodes
+
+    def inspect_node(self, node: Star) -> dict:
+        if not isinstance(node, PullStar):
+            return self.probe(node) if self.probe else {"status": "unavailable", "reason": "star_token_not_configured"}
+        with self.changed:
+            row = self.db.execute("SELECT * FROM workers WHERE star_id=?", (node.star_id,)).fetchone()
+        if not row:
+            return {"status": "unreachable", "reason": "removed"}
+        state = worker_view(row)["connection"]
+        if state != "online":
+            return {"status": "unreachable", "reason": state}
+        info = json.loads(row["inventory"])
+        if row["command"]:
+            info.update(state="switching", status="unavailable", activation={"status": "loading"})
+        return info
+
+    def activate(self, node: Star, target: dict) -> tuple[int, dict]:
+        if not isinstance(node, PullStar):
+            if not self.probe:
+                raise ApiError(503, "star_token_not_configured")
+            return self.probe.request(node, "POST", "/v1/activate", json.dumps(target))
+        with self.changed, self.db:
+            info = self.inspect_node(node)
+            if (info.get("state") in ("busy", "switching") or info.get("slots_busy") or
+                    self.db.execute("SELECT 1 FROM assignments WHERE star_id=? AND state IN ('pending','active')",
+                                    (node.star_id,)).fetchone()):
+                return 409, {"error": "star_busy"}
+            if not any(s["name"] == target["service"] and m.get("managed") is True and m["id"] == target["model"]
+                       for s in info.get("services", []) for m in s["models"]):
+                return 422, {"error": "unknown_profile"}
+            command = dict(command="activate", command_id=str(uuid4()), target=target)
+            self.db.execute("UPDATE workers SET command=? WHERE star_id=? AND enabled=1",
+                            (json.dumps(command), node.star_id))
+            self.changed.notify_all()
+            return 202, {**target, "status": "loading"}
+
+    def worker(self, digest: str) -> sqlite3.Row:
+        row = self.db.execute("SELECT * FROM workers WHERE digest=?", (digest,)).fetchone()
+        if not row:
+            raise ApiError(401, "invalid_star_token")
+        return row
+
+    def accept_report(self, name: str, report: dict, nodes: dict[str, Star]) -> None:
+        task_id, job_id = report.get("task_id"), report.get("job_id")
+        if not isinstance(task_id, str):
+            raise ApiError(400, "invalid_report")
+        row = self.db.execute("""SELECT a.*, t.dispatched_at,t.timeout_s,t.status FROM assignments a
+            JOIN tasks t ON t.uuid=a.task_id WHERE a.star_id=? AND a.task_id=?""", (name, task_id)).fetchone()
+        if not row or row["state"] == "closed":
+            return
+        if row["state"] == "cancel":
+            if report.get("status") == "cancelled" and row["job_id"] == job_id:
+                self.db.execute("UPDATE assignments SET state='closed' WHERE task_id=? AND star_id=?", (task_id, name))
+                if job_id is None and report.get("unstarted") is True:
+                    self.db.execute("DELETE FROM assignments WHERE task_id=? AND star_id=?", (task_id, name))
+            return
+        if row["state"] == "pending":
+            if report.get("status") == "rejected":
+                self.db.execute("DELETE FROM assignments WHERE task_id=? AND star_id=?", (task_id, name))
+                self.db.execute("UPDATE tasks SET star_id=NULL WHERE uuid=? AND status='queued'", (task_id,))
+                if report.get("http") in (400, 413):
+                    self.finish(task_id, "failed", "invalid_job")
+                return
+            if (not isinstance(job_id, str) or str(UUID(job_id)) != job_id or job_id == task_id or
+                    report.get("status") not in ("accepted", "running", "completed", "failed", "cancelled")):
+                raise ApiError(400, "invalid_job_id")
+            now = utc_now()
+            accepted = self.db.execute("""UPDATE tasks SET status='dispatched',attempts=attempts+1,
+                dispatched_at=?, job_id=?, error=NULL WHERE uuid=? AND status='queued' AND star_id=?""",
+                (now, job_id, task_id, name))
+            self.db.execute("""UPDATE assignments SET job_id=?,state=?,updated_at=? WHERE task_id=? AND star_id=?""",
+                            (job_id, "active" if accepted.rowcount else "cancel", now, task_id, name))
+            LOG.info("event=pull_accepted task_id=%s star_id=%s job_id=%s", task_id, name, job_id)
+            return
+        if job_id == row["job_id"]:
+            self.reconcile(row, 404 if report.get("status") == "missing" else 200, report, nodes)
+
+    def exchange(self, digest: str, data: dict) -> dict:
+        raw = data.get("inventory")
+        reports = data.get("reports", [])
+        if (not isinstance(raw, dict) or raw.get("status") not in ("ready", "unavailable")
+                or len(json.dumps(raw)) > MAX_STATUS_BYTES or not isinstance(reports, list)
+                or not all(isinstance(item, dict) for item in reports)):
+            raise ApiError(400, "invalid_worker_update")
+        info = NodeProbe.normalize(200 if raw["status"] == "ready" else 503, raw)
+        if "slots_total" not in info or info.get("service") not in (None, "mock", "comfy", "ds4", "unsloth", "ollama"):
+            raise ApiError(400, "invalid_inventory")
+        nodes = self.nodes()
+        with self.changed:
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                row = self.worker(digest)
+                name = row["star_id"]
+                self.db.execute("UPDATE workers SET last_seen=?,inventory=? WHERE star_id=?",
+                                (time.time(), json.dumps(info), name))
+                if row["command"] and data.get("ack") == json.loads(row["command"])["command_id"]:
+                    LOG.info("event=worker_command star_id=%s command=%s success=%s", name,
+                             json.loads(row["command"])["command"], data.get("success") is True)
+                    self.db.execute("UPDATE workers SET command=NULL WHERE star_id=?", (name,))
+                for report in reports:
+                    self.accept_report(name, report, nodes)
+            self.refresh_slots = True
+            self.wake.set()
+            deadline = time.monotonic() + (0 if data.get("wait") is False else 25)
+            while not self.stop.is_set():
+                row = self.worker(digest)
+                work = self.db.execute("""SELECT a.task_id,a.job_id,a.state,a.service,t.status FROM assignments a
+                    JOIN tasks t ON t.uuid=a.task_id WHERE a.star_id=? AND a.state!='closed' ORDER BY a.rowid""",
+                                       (name,)).fetchall()
+                watch = [{"task_id": a["task_id"], "job_id": a["job_id"]} for a in work if a["state"] == "active"]
+                for a in work:
+                    if a["state"] == "cancel":
+                        return dict(command="cancel", task_id=a["task_id"], job_id=a["job_id"], watch=watch)
+                if row["enabled"]:
+                    for a in work:
+                        if a["state"] == "pending" and a["status"] == "queued":
+                            task = self.db.execute("SELECT * FROM tasks WHERE uuid=?", (a["task_id"],)).fetchone()
+                            return dict(command="execute", job=self.payload(task, a["service"]), watch=watch)
+                    if row["command"]:
+                        return {**json.loads(row["command"]), "watch": watch}
+                if watch or info.get("state") == "switching" or not row["enabled"]:
+                    deadline = min(deadline, time.monotonic() + 1)
+                elif not info.get("services"):
+                    deadline = min(deadline, time.monotonic() + 2)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {"command": "idle" if row["enabled"] else "drain", "watch": watch}
+                self.changed.wait(min(remaining, 1))
+            raise ApiError(503, "shutting_down")
+
     def authenticate(self, header: str) -> sqlite3.Row:
         if not header.startswith("Bearer ") or not header.isascii():
             raise ApiError(401, "authorization_required")
@@ -647,9 +935,9 @@ class TaskQueue:
 
     def submit(self, client: str, data: dict) -> dict:
         validate_prompt(data)
-        if not self.probe:
+        stars = self.nodes()
+        if not self.probe and not any(isinstance(s, PullStar) for s in stars.values()):
             raise ApiError(503, "star_token_not_configured")
-        stars = load_registry(self.registry)
         target = data.get("target_star")
         if not stars or (target and target not in stars):
             raise ApiError(422, "no_registered_star")
@@ -759,6 +1047,8 @@ class TaskQueue:
             LOG.info("task_id=%s status=%s error=%s", task_id, status,
                      error if error in known else ("other" if error else "-"))
         self.db.execute("""UPDATE assignments SET state='cancel' WHERE task_id=? AND state='active'""", (task_id,))
+        self.db.execute("""UPDATE assignments SET state='cancel' WHERE task_id=? AND state='pending'
+            AND star_id IN (SELECT star_id FROM workers)""", (task_id,))
         self.changed.notify_all()
 
     @staticmethod
@@ -800,7 +1090,6 @@ class TaskQueue:
         return -slots / info["slots_total"], pressure
 
     def prepare(self, task: sqlite3.Row, free: dict[Star, int], excluded: set[str], demand: int) -> None:
-        assert self.probe
         kind = task["type"]
         choices = []
         warm_slots = 0
@@ -827,7 +1116,7 @@ class TaskQueue:
         for star, (service, model) in sorted(choices, key=lambda pair: self.rank(pair[0], free[pair[0]])):
             payload = {"service": service, "model": model}
             try:
-                code, _ = self.probe.request(star, "POST", "/v1/activate", json.dumps(payload))
+                code, _ = self.activate(star, payload)
             except NETWORK_ERRORS:
                 code = 0
             free[star] = 0
@@ -846,7 +1135,7 @@ class TaskQueue:
             while not self.stop.is_set():
                 self.wake.clear()
                 try:
-                    stars = load_registry(self.registry)
+                    stars = self.nodes()
                     now = time.monotonic()
                     if now >= cleanup:
                         with self.changed, self.db:
@@ -865,22 +1154,22 @@ class TaskQueue:
                     # A burst of submissions shares one capacity snapshot. Workers still
                     # enforce their slots atomically when accepting individual jobs.
                     interval = 1 if waiting else 10
-                    if self.probe and (self.refresh_slots or now - last_probe >= interval
-                                       or tuple(self.snapshot) != tuple(stars.values())):
+                    if (self.refresh_slots or now - last_probe >= interval
+                            or tuple(self.snapshot) != tuple(stars.values())):
                         previous = self.snapshot
-                        self.snapshot = dict(zip(stars.values(), pool.map(self.probe, stars.values()), strict=True))
+                        self.refresh_slots = False
+                        self.snapshot = dict(zip(stars.values(), pool.map(self.inspect_node, stars.values()), strict=True))
                         for star, info in self.snapshot.items():
                             if info.get("status") != previous.get(star, {}).get("status"):
                                 reason = info.get("reason")
                                 if reason not in ("tls_error", "timeout", "connection_error", "invalid_status_response",
-                                                  "engine_switching",
+                                                  "engine_switching", "offline", "suspect", "revoked", "disabled",
                                                   "no_backend_ready", "multiple_backends_ready"):
                                     reason = "-"
                                 LOG.info("event=probe star_id=%s status=%s reason=%s http=%s",
                                          star.star_id, info["status"], reason, info.get("http_status", "-"))
                         last_probe = time.monotonic()
-                        self.refresh_slots = False
-                    if waiting and self.probe:
+                    if waiting:
                         self.schedule()
                 except Exception as exc:
                     LOG.error("event=scheduler_failed error=%s", type(exc).__name__)
@@ -925,6 +1214,12 @@ class TaskQueue:
                     if not task:
                         break
                     # Persist the destination before sending. Replay the same UUID after a lost ACK.
+                    if isinstance(star, PullStar):
+                        eligible = self.db.execute("""SELECT 1 FROM workers WHERE star_id=? AND enabled=1
+                            AND last_seen>? AND command IS NULL""", (star.star_id, time.time() - 30)).fetchone()
+                        if not eligible:
+                            free[star] = 0
+                            continue
                     reserved = self.db.execute("""INSERT OR IGNORE INTO assignments
                         (task_id, star_id, service, state, updated_at) VALUES (?,?,?,'pending',?)""",
                         (task_id, star.star_id, info["service"], utc_now()))
@@ -939,8 +1234,8 @@ class TaskQueue:
             else:
                 self.prepare(row, free, excluded, remaining)
 
-    def dispatch(self, star: Star, task: sqlite3.Row, service: str) -> bool:
-        assert self.probe
+    @staticmethod
+    def payload(task: sqlite3.Row, service: str) -> dict:
         task_id = task["uuid"]
         payload = {"task_id": task_id, "uuid": task_id, "type": task["type"], "service": service,
                    "model": task["model"], "params": json.loads(task["params"]), "timeout_s": task["timeout_s"]}
@@ -948,6 +1243,17 @@ class TaskQueue:
             payload["messages"] = json.loads(task["messages"])
         else:
             payload["prompt"] = task["prompt"]
+        return payload
+
+    def dispatch(self, star: Star, task: sqlite3.Row, service: str) -> bool:
+        if isinstance(star, PullStar):
+            with self.changed:
+                self.changed.notify_all()
+            return True
+        if not self.probe:
+            return False
+        task_id = task["uuid"]
+        payload = self.payload(task, service)
         job_id = None
         # A dropped response can hide a committed job. Retry on that Star first.
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -981,8 +1287,6 @@ class TaskQueue:
         return True
 
     def poll(self, stars: dict[str, Star], pool: ThreadPoolExecutor) -> None:
-        if not self.probe:
-            return
         with self.changed:
             rows = self.db.execute("""SELECT a.*, t.dispatched_at,t.timeout_s,t.status FROM assignments a
                 JOIN tasks t ON t.uuid=a.task_id WHERE a.state IN ('active','pending','cancel')""").fetchall()
@@ -992,6 +1296,22 @@ class TaskQueue:
         for row in rows:
             task_id, job_id = row["task_id"], row["job_id"]
             star = stars.get(row["star_id"])
+            if isinstance(star, PullStar):
+                with self.changed, self.db:
+                    # Reports renew individual assignments. A heartbeat alone cannot keep a lost job alive.
+                    age = (datetime.now(UTC) - datetime.fromisoformat(row["updated_at"])).total_seconds()
+                    if row["state"] == "pending" and (age >= 90 or row["status"] != "queued"):
+                        deleted = self.db.execute("""UPDATE assignments SET state='cancel' WHERE task_id=? AND star_id=?
+                            AND state='pending'""", (task_id, row["star_id"]))
+                        if deleted.rowcount:
+                            self.db.execute("UPDATE tasks SET star_id=NULL WHERE uuid=? AND status='queued'", (task_id,))
+                    elif row["state"] == "active" and (age >= 90 or self.timed_out(row)):
+                        if self.db.execute("""SELECT 1 FROM assignments WHERE task_id=? AND star_id=?
+                                AND state='active' AND updated_at=?""", (task_id, row["star_id"], row["updated_at"])).fetchone():
+                            self.reconcile(row, 404, {}, stars)
+                continue
+            if not self.probe and star:
+                continue
             if row["state"] == "pending":
                 with self.changed, self.db:
                     task = self.db.execute("SELECT * FROM tasks WHERE uuid=?", (task_id,)).fetchone()
@@ -1020,8 +1340,7 @@ class TaskQueue:
         return elapsed.total_seconds() >= row["timeout_s"]
 
     def read_job(self, star: Star | None, row: sqlite3.Row) -> tuple[int, dict]:
-        assert self.probe
-        if not star:
+        if not star or not self.probe:
             return 404, {}
         method = "DELETE" if row["state"] == "cancel" else "GET"
         try:
@@ -1154,12 +1473,12 @@ class PolarisHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def read_json(self) -> dict:
+    def read_json(self, limit: int = 1_000_000) -> dict:
         lengths = self.headers.get_all("Content-Length", [])
         if "Transfer-Encoding" in self.headers or len(lengths) != 1 or not lengths[0].isdecimal():
             raise ApiError(400, "invalid_request_length")
         length = int(lengths[0])
-        if length > 1_000_000:
+        if length > limit:
             raise ApiError(413, "payload_too_large")
         body = self.rfile.read(length)
         data = json.loads(body.decode("utf-8"))
@@ -1223,20 +1542,29 @@ class PolarisHandler(BaseHTTPRequestHandler):
     def admin_request(self, path: str, query: dict[str, str]) -> tuple[int, dict]:
         if path == "/v1/stars" and self.command == "GET":
             return 200, self.star_registry(query.get("probe") == "true")
+        operation = re.fullmatch(r"/v1/stars/([A-Za-z0-9_.-]+)/(drain|resume)", path)
+        if self.command == "POST" and operation:
+            name, action = operation.groups()
+            with self.server.tasks.changed:
+                try:
+                    result = manage_worker(self.server.tasks.db, name, "disable" if action == "drain" else "enable")
+                except UnknownStar:
+                    raise ApiError(404, "paired_star_not_found") from None
+                self.server.tasks.changed.notify_all()
+                self.server.tasks.refresh_slots = True
+                self.server.tasks.wake.set()
+                return 200, result
         if self.command == "POST" and path.startswith("/v1/stars/") and path.endswith("/activate"):
             target = self.read_json()
             if set(target) != {"service", "model"} or not all(isinstance(v, str) and v for v in target.values()):
                 raise ApiError(400, "expected_service_and_model")
             self.identity(admin_only=True)
             star_id = path.removeprefix("/v1/stars/").removesuffix("/activate")
-            node = load_registry(self.server.registry).get(star_id)
+            node = self.server.tasks.nodes().get(star_id)
             if node is None:
                 raise ApiError(404, "star_not_found")
-            probe = self.server.probe
-            if probe is None:
-                raise ApiError(503, "star_token_not_configured")
             try:
-                code, reply = probe.request(node, "POST", "/v1/activate", json.dumps(target))
+                code, reply = self.server.tasks.activate(node, target)
             except NETWORK_ERRORS:
                 raise ApiError(502, "star_unreachable") from None
             self.server.tasks.refresh_slots = True
@@ -1244,6 +1572,8 @@ class PolarisHandler(BaseHTTPRequestHandler):
             return code, reply
         if path.startswith("/v1/stars/") and self.command in ("PUT", "DELETE"):
             star_id = path.removeprefix("/v1/stars/")
+            if isinstance(self.server.tasks.nodes().get(star_id), PullStar):
+                raise ApiError(409, "use_local_worker_management")
             if not STAR_ID.fullmatch(star_id):
                 raise ApiError(400, "invalid_star_id")
             star = None
@@ -1290,16 +1620,18 @@ class PolarisHandler(BaseHTTPRequestHandler):
 
     def star_registry(self, include_probe: bool) -> dict:
         try:
-            stars = list(load_registry(self.server.registry).values())
+            stars = list(self.server.tasks.nodes().values())
         except (OSError, ValueError, RecursionError):
             raise ApiError(500, "invalid_registry") from None
-        nodes = [asdict(star) for star in stars]
+        with self.server.tasks.changed:
+            workers = {r["star_id"]: worker_view(r) for r in self.server.tasks.db.execute("SELECT * FROM workers")}
+        nodes = [workers.get(star.star_id, asdict(star)) for star in stars]
         if stars and include_probe:
             probe = self.server.probe
-            if probe is None:
+            if probe is None and not workers:
                 raise ApiError(503, "star_token_not_configured")
             with ThreadPoolExecutor(max_workers=min(8, len(stars))) as executor:
-                for node, status in zip(nodes, executor.map(probe, stars), strict=True):
+                for node, status in zip(nodes, executor.map(self.server.tasks.inspect_node, stars), strict=True):
                     node["probe"] = status
         return {"stars": nodes}
 
@@ -1318,9 +1650,44 @@ class PolarisHandler(BaseHTTPRequestHandler):
             return
         self.api_request()
 
+    def worker_request(self, path: str) -> None:
+        tasks = self.server.tasks
+        try:
+            if self.server.tls is None and not ipaddress.ip_address(self.client_address[0]).is_loopback:
+                raise ApiError(403, "https_required")
+            opening = path == "/v1/worker/pair"
+            digest = None
+            if not opening:
+                headers = self.headers.get_all("Authorization", [])
+                if len(headers) != 1 or not re.fullmatch("Bearer [0-9a-f]{64}", headers[0]):
+                    raise ApiError(401, "invalid_star_token")
+                digest = hashlib.sha256(headers[0][7:].encode()).hexdigest()
+            if path == "/v1/worker/poll" and digest:
+                with tasks.changed:
+                    tasks.worker(digest)
+                reply = tasks.exchange(digest, self.read_json(34_000_000))
+            elif opening or path == "/v1/worker/confirm":
+                data = self.read_json(2048)
+                with tasks.changed:
+                    reply = pair_request(tasks.db, self.server.registry, data, digest)
+                tasks.wake.set()
+            else:
+                raise ApiError(404, "route_not_found")
+            self.send_json(200, reply, no_store=True)
+        except ApiError as exc:
+            self.send_json(exc.status, {"error": exc.code})
+        except (ValueError, RecursionError, TypeError, OverflowError):
+            self.send_json(400, {"error": "invalid_worker_request"})
+        except (sqlite3.Error, OSError):
+            self.send_json(503, {"error": "worker_unavailable"})
+
     def do_POST(self) -> None:
+        if self.path.startswith("/v1/worker/"):
+            self.worker_request(self.path)
+            return
         path = self.path.partition("?")[0]
-        if path in ("/v1/prompts", "/v1/users") or (path.startswith("/v1/stars/") and path.endswith("/activate")):
+        if path in ("/v1/prompts", "/v1/users") or (
+                path.startswith("/v1/stars/") and path.endswith(("/activate", "/drain", "/resume"))):
             self.api_request()
             return
         authority = self.server.authority
@@ -1513,6 +1880,9 @@ def main() -> None:
 
     stars = commands.add_parser("stars", help="Read or update the registry")
     actions = stars.add_subparsers(dest="action", required=True)
+    actions.add_parser("pair", help="Open a temporary pairing window for one outbound Star")
+    for action in ("info", "enable", "disable", "revoke", "unload", "refresh"):
+        actions.add_parser(action).add_argument("star_id")
     actions.add_parser("list", help="List configured nodes")
     set_star = actions.add_parser("set", help="Add or update a node by ID")
     set_star.add_argument("star_id")
@@ -1545,15 +1915,27 @@ def main() -> None:
         elif args.action == "enroll":
             CertificateAuthority(DEFAULT_REGISTRY.parent).require_keys()
             print(EnrollmentStore(registry).issue_code(args.star_id))
-        elif args.action == "list":
-            print(json.dumps({"stars": [asdict(star) for star in load_registry(registry).values()]}, indent=2))
-        elif args.action == "set":
-            star = Star(args.star_id, args.ip, args.port, args.scheme)
-            update_registry(registry, star.star_id, star)
-            print(f"Saved node {star.star_id} to {registry}")
         else:
-            update_registry(registry, args.star_id, None)
-            print(f"Removed node {args.star_id} from {registry}")
+            with closing(open_database(registry.with_name("polaris.db"))) as db:
+                paired = {r["star_id"]: worker_view(r) for r in db.execute("SELECT * FROM workers")}
+                if args.action == "pair":
+                    pairing_cli(db)
+                elif args.action == "list":
+                    entries = [asdict(s) for s in load_registry(registry).values() if s.star_id not in paired]
+                    print(json.dumps({"stars": entries + list(paired.values())}, indent=2))
+                elif args.action == "set":
+                    if args.star_id in paired:
+                        raise ValueError("ID belongs to a paired Star")
+                    star = Star(args.star_id, args.ip, args.port, args.scheme)
+                    update_registry(registry, star.star_id, star)
+                    print(f"Saved node {star.star_id} to {registry}")
+                elif args.action == "remove" and args.star_id not in paired:
+                    update_registry(registry, args.star_id, None)
+                    print(f"Removed node {args.star_id} from {registry}")
+                else:
+                    print(json.dumps(manage_worker(db, args.star_id, args.action), indent=2))
+    except (KeyboardInterrupt, EOFError):
+        parser.exit(1, "Operation cancelled.\n")
     except (ApiError, OSError, ValueError, RecursionError, sqlite3.Error) as exc:
         if args.command == "serve":
             LOG.error("event=startup_failed error=%s errno=%s", type(exc).__name__, getattr(exc, "errno", None))

@@ -99,6 +99,13 @@ jobs:
             --from . --dir "$scratch/waiting" --service --service-scope user </dev/null
           grep -Fx 'POLARIS_TOKEN=""' "$scratch/waiting/star.env"
           test ! -e "$SYSTEMCTL_LOG"
+          mkdir "$scratch/paired"
+          printf '{}\n' > "$scratch/paired/pairing.json"
+          XDG_CONFIG_HOME="$scratch/paired-config" sh -c "$installer" constellation-install star \
+            --from . --dir "$scratch/paired" --service --service-scope user </dev/null
+          test ! -s "$scratch/paired/star.env"
+          test ! -f "$scratch/paired/star.key"
+          test -L "$scratch/paired-config/systemd/user/constellation-star.service"
           sh -c "$installer" constellation-install polaris --from . --dir "$TEST_INSTALL_DIR" --service --service-scope user </dev/null
           sh -c "$installer" constellation-install star --from . --dir "$TEST_INSTALL_DIR" --service --service-scope user </dev/null
           python - <<'PY'
