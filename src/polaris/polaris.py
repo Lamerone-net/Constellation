@@ -377,6 +377,17 @@ class NodeProbe:
 
 TERMINAL = {"completed", "failed", "cancelled", "expired"}
 NETWORK_ERRORS = (OSError, ValueError, RecursionError, http.client.HTTPException)
+PRIVACY_NOTICE = (
+    "Prompts, documents and results are confidential. Operators must not publish, share, train on "
+    "or reuse them without authorization. Polaris sends work to selected Stars and may retry on "
+    "another Star. Use only trusted operators. A server administrator can modify software or copy data. "
+    "Star owners are responsible for their systems. Users are responsible for choosing the service and "
+    "submitting only authorized data. Constellation's maintainers do not operate independent deployments. "
+    "Applicable legal obligations remain in force. Polaris schedules cleanup 30 days after a task ends. "
+    "Updated Stars remove job content after confirmed delivery. External engines, backups and "
+    "administrator copies have separate retention policies."
+)
+
 LOG = logging.getLogger("polaris")
 
 
@@ -455,6 +466,10 @@ def open_database(path: Path) -> sqlite3.Connection:
             star_id TEXT, binding TEXT, code_hash TEXT, failures INTEGER DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS worker_jobs ON assignments(star_id,state);
+        CREATE TABLE IF NOT EXISTS delivery_receipts (
+            star_id TEXT, task_id TEXT, job_id TEXT, created_at TEXT,
+            PRIMARY KEY(star_id,task_id,job_id)
+        );
     """)
     # Serialize the upgrade with concurrent server and CLI starts. Existing keys
     # keep their UUIDs and inherit the number of submissions still on record.
@@ -895,7 +910,11 @@ class TaskQueue:
                              json.loads(row["command"])["command"], data.get("success") is True)
                     self.db.execute("UPDATE workers SET command=NULL WHERE star_id=?", (name,))
                 for report in reports:
-                    self.accept_report(name, report, nodes)
+                    if report.get("status") == "purged":
+                        self.db.execute("""DELETE FROM delivery_receipts WHERE star_id=? AND task_id=? AND job_id=?""",
+                                        (name, report.get("task_id"), report.get("job_id")))
+                    else:
+                        self.accept_report(name, report, nodes)
             self.refresh_slots = True
             self.wake.set()
             deadline = time.monotonic() + (0 if data.get("wait") is False else 25)
@@ -905,6 +924,10 @@ class TaskQueue:
                     JOIN tasks t ON t.uuid=a.task_id WHERE a.star_id=? AND a.state!='closed' ORDER BY a.rowid""",
                                        (name,)).fetchall()
                 watch = [{"task_id": a["task_id"], "job_id": a["job_id"]} for a in work if a["state"] == "active"]
+                receipt = self.db.execute("""SELECT task_id,job_id FROM delivery_receipts
+                    WHERE star_id=? ORDER BY rowid LIMIT 1""", (name,)).fetchone()
+                if receipt and raw.get("cleanup_ack") is True:
+                    return dict(command="purge", **receipt, watch=watch)
                 for a in work:
                     if a["state"] == "cancel":
                         return dict(command="cancel", task_id=a["task_id"], job_id=a["job_id"], watch=watch)
@@ -1141,6 +1164,8 @@ class TaskQueue:
                         with self.changed, self.db:
                             self.db.execute("DELETE FROM tasks WHERE datetime_end<?",
                                             ((datetime.now(UTC) - timedelta(days=30)).isoformat(),))
+                            self.db.execute("DELETE FROM delivery_receipts WHERE created_at<?",
+                                            ((datetime.now(UTC) - timedelta(days=7)).isoformat(),))
                         cleanup = now + 3600
                     self.poll(stars, pool)
                     with self.changed, self.db:
@@ -1290,6 +1315,8 @@ class TaskQueue:
         with self.changed:
             rows = self.db.execute("""SELECT a.*, t.dispatched_at,t.timeout_s,t.status FROM assignments a
                 JOIN tasks t ON t.uuid=a.task_id WHERE a.state IN ('active','pending','cancel')""").fetchall()
+            rows.extend(self.db.execute("""SELECT *, 'receipt' AS state FROM delivery_receipts
+                WHERE star_id NOT IN (SELECT star_id FROM workers)""").fetchall())
         now = time.monotonic()
         due = []
         current = set()
@@ -1323,7 +1350,8 @@ class TaskQueue:
             overdue = row["state"] == "active" and self.timed_out(row)
             current.add(job_id)
             poll_key = (job_id, row["state"])
-            if not overdue and now - self.last_poll.get(poll_key, -self.interval) < self.interval:
+            delay = max(10, self.interval) if row["state"] == "receipt" else self.interval
+            if not overdue and now - self.last_poll.get(poll_key, -delay) < delay:
                 continue
             self.last_poll[poll_key] = now
             due.append(row)
@@ -1344,12 +1372,23 @@ class TaskQueue:
             return 404, {}
         method = "DELETE" if row["state"] == "cancel" else "GET"
         try:
+            if row["state"] == "receipt":
+                return self.probe.request(star, "POST", "/v1/jobs/" + row["job_id"] + "/ack",
+                                          json.dumps({"task_id": row["task_id"]}))
             return self.probe.request(star, method, "/v1/jobs/" + row["job_id"])
         except NETWORK_ERRORS:
             return 0, {}
 
     def reconcile(self, row: sqlite3.Row, status: int, reply: dict, stars: dict[str, Star]) -> None:
         task_id, job_id = row["task_id"], row["job_id"]
+        if row["state"] == "receipt":
+            if (status == 200 and reply.get("task_id") == task_id and reply.get("job_id") == job_id
+                    and reply.get("status") == "purged"):
+                self.db.execute("DELETE FROM delivery_receipts WHERE task_id=? AND job_id=?", (task_id, job_id))
+            elif status in (400, 404, 405):
+                LOG.warning("event=cleanup_unsupported star_id=%s job_id=%s http=%d", row["star_id"], job_id, status)
+                self.db.execute("DELETE FROM delivery_receipts WHERE task_id=? AND job_id=?", (task_id, job_id))
+            return
         if row["state"] == "cancel":
             if status in (200, 404):
                 self.refresh_slots = True
@@ -1383,6 +1422,10 @@ class TaskQueue:
                 self.db.execute("UPDATE assignments SET updated_at=? WHERE task_id=? AND job_id=?",
                                 (utc_now(), task_id, job_id))
                 return
+            # Commit the cleanup request with the terminal result. Delivery runs only after commit.
+            self.db.execute("INSERT OR IGNORE INTO delivery_receipts VALUES (?,?,?,?)",
+                            (row["star_id"], task_id, job_id, utc_now()))
+            self.wake.set()
             self.db.execute("UPDATE assignments SET state='closed' WHERE task_id=? AND job_id=?", (task_id, job_id))
             self.refresh_slots = True
             if state == "completed":
@@ -1645,6 +1688,9 @@ class PolarisHandler(BaseHTTPRequestHandler):
         self.api_request()
 
     def do_GET(self) -> None:
+        if self.path.partition("?")[0] == "/v1/privacy":
+            self.send_json(200, {"notice": PRIVACY_NOTICE})
+            return
         if self.path.partition("?")[0] == "/v1/health":
             self.send_json(200, {"status": "ok"})
             return
@@ -1831,6 +1877,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Manage Polaris, Star nodes, users and prompt statistics")
     parser.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY, help="Path to stars.json")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("privacy", help="Display the data handling notice")
     logs = commands.add_parser("logs", help="Show recent local diagnostic events")
     logs.add_argument("source", choices=("runtime", "install"), nargs="?", default="runtime")
     logs.add_argument("--lines", type=int, default=80)
@@ -1897,7 +1944,9 @@ def main() -> None:
     args = parser.parse_args()
     try:
         registry = args.registry.resolve()
-        if args.command == "logs":
+        if args.command == "privacy":
+            print(PRIVACY_NOTICE)
+        elif args.command == "logs":
             show_log(registry.parent, "polaris" if args.source == "runtime" else "polaris-install", args.lines)
         elif args.command == "serve":
             os.umask(0o077)

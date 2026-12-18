@@ -58,6 +58,14 @@ Section 12 of the specification lists the information to gather about DS4, Unslo
 
 **Consequences.** A paired Star depends on outbound HTTPS and proxy timeouts. Its last inventory can become stale. Scheduling excludes workers after 30 seconds without an update. A 90-second job lease tolerates transient loss. Verify mixed fleets, lost acknowledgements, cancellation, restart, late results, expiry and revocation.
 
+## ADR-007 — Delete worker content after confirmed delivery
+
+**Accepted 2026-12-18.** Job results may contain copies of sensitive inputs. Workers need to retry delivery without keeping a second long-term copy (§§5, 6 and 9).
+
+**Decision.** Commit a receipt alongside the result. Retry delivery of the receipt on either transport. Remove worker job content after matching both IDs, and keep only IDs, status and finish time for deduplication. Use SQLite secure deletion and request WAL truncation. Transfer managed preset media to Polaris before clearing the corresponding result on Star.
+
+**Consequences.** Both components must support receipts. Machine owners remain responsible for external engine data and backups. Test lost receipts, restart, duplicate acknowledgements, mismatched IDs, private output removal and confinement of file cleanup to one job.
+
 ## ADR format
 
 Use an `ADR-NNN` title for each decision and include **status and date**, **context**, **decision**, and **consequences**. Link the relevant sections of the specification and identify what to verify if the decision affects the implementation.

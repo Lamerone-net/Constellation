@@ -4,6 +4,8 @@
 
 Constellation gives clients one REST API for running inference across local machines. Submit a prompt, get a UUID, and use it to check progress or retrieve the result.
 
+> **Confidentiality and responsible use.** Operators must keep prompts, documents and results confidential. Only use Stars whose owners you trust. Administrators can modify a server to copy content. Star owners are responsible for their systems and users are responsible for selecting the service and submitting authorized data. Read the [privacy notice](PRIVACY.md) before sending any material. It is also available in summary via `GET /v1/privacy`, `./polaris.py privacy` and `./star.py --privacy`.
+
 **Polaris** keeps the queue in SQLite and assigns work based on model readiness, free slots and machine load. Each **Star** runs on a compute node, reports its capabilities and executes jobs. Both programs ship as single Python files and use only the **Python 3.11+ standard library**.
 
 [Install on Linux](#install-on-linux) · [Star setup](#set-up-a-star) · [Diagnostics](#diagnose-an-installation-or-job) · [Send a prompt](#send-a-prompt-through-polaris) · [Configure engine switching](#configure-engine-switching) · [Manage users and statistics](#manage-users-and-statistics)
@@ -30,7 +32,7 @@ Star checks that the current job has finished before changing engines. Polaris w
 | Ollama | Text and vision chat | Installed tags, models in memory and reported capabilities |
 | ComfyUI | Image and video workflows | Local workflow, model catalog and queue availability |
 
-Automatic switching uses optional local systemd profiles. ComfyUI loads weights as the workflow runs. Generated files stay on the Star and Polaris returns their output metadata.
+Automatic switching uses optional local systemd profiles. ComfyUI loads weights as the workflow runs. Built-in presets transfer supported media to Polaris. Operators of custom workflows manage their own media files.
 
 ## Install on Linux
 
@@ -244,7 +246,7 @@ Send either a text `prompt` or a `messages` array. Use optional `service`, `mode
 
 Star advertises `llm` by default. For vision, send the backend's native multimodal chat messages and use a vision profile or a model that advertises vision. The `--vision` flag provides a fallback for older catalogs. ComfyUI handles `image` and `video` through local workflows. For a local simulation, start Star with `--mock-delay-ms 500` and request `"service":"mock"`. The mock accepts all five types including `sound` and echoes text for testing.
 
-Each Star has one slot by default. Set `--slots` to match backend capacity. Polaris polls active jobs every five seconds (`serve --poll-interval`), accepts 60 submissions per minute per key (`--rate-limit`) and expires queued requests after one hour (`--queue-timeout`). SQLite stores the prompts and results locally. Polaris keeps terminal tasks for 30 days and Stars keep terminal jobs for 7 days. A network partition can cause a second execution on another node. Polaris commits at most one result per task.
+Each Star has one slot by default. Set `--slots` to match backend capacity. Polaris polls direct workers every five seconds (`serve --poll-interval`), accepts 60 submissions per minute per key (`--rate-limit`) and expires queued requests after one hour (`--queue-timeout`). Polaris schedules cleanup of terminal tasks after 30 days. Updated Stars remove content after confirmed delivery. Deduplication records and unacknowledged terminal jobs expire after seven days. A network partition can cause a second execution on another node. Polaris commits at most one result per task. Use `target_star` to restrict the task to a particular trusted machine.
 
 ## Manage users and statistics
 
@@ -325,7 +327,7 @@ The units must already exist and Star must have permission to start and stop the
 
 - **DS4 and Unsloth** — Configure a unit per model that starts the engine with its weights, such as `ds4-server -m /path/to/model.gguf` or `unsloth run --model MODEL --disable-tools`. Use the exact ID exposed by `/v1/models`. DS4 can expose multiple aliases for the same weights. [DS4 server](https://github.com/antirez/ds4/blob/main/docs/SERVER.md) · [Unsloth Studio](https://unsloth.ai/docs/basics/api)
 - **Ollama** — Use an installed model tag. Star preloads it through `/api/generate` and checks residency via `/api/ps`. [Ollama model loading](https://docs.ollama.com/faq#how-can-i-preload-a-model-into-ollama-to-get-faster-response-times)
-- **ComfyUI** — Export the working graph in API format and place it beside the profiles file. The graph must reference the configured model filename. Set `folder` to its ComfyUI model category and `prompt_node` to the positive prompt node containing `inputs.text`. Star checks the model catalog and submits the local graph with that text replaced. ComfyUI loads weights during execution. Submit a text `prompt` with `"service":"comfy"` and the configured type. The result contains `output.prompt_id` and `output.outputs` with native output metadata. Generated files stay on the worker. [ComfyUI routes](https://docs.comfy.org/development/comfyui-server/comms_routes)
+- **ComfyUI** — Export the working graph in API format and place it beside the profiles file. The graph must reference the configured model filename. Set `folder` to its ComfyUI model category and `prompt_node` to the positive prompt node containing `inputs.text`. Star checks the model catalog and submits the local graph with that text replaced. Submit a text `prompt` with `"service":"comfy"` and the configured type. Custom workflows return native output metadata and retain files under operator control. Built-in presets include `output.outputs[node].images[].data_base64` for PNG or animated WebP files up to 20 MiB in total. Star removes the temporary files it collects. [ComfyUI routes](https://docs.comfy.org/development/comfyui-server/comms_routes)
 
 After editing the profiles, restart the Star service. Query the inventory through Polaris with an administrator key. To request a specific switch manually, send the service and model from a managed profile.
 

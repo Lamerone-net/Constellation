@@ -9,6 +9,7 @@ and forwards the backend's native /v1 paths. See /v1/status for readiness.
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import deque
 from logging.handlers import RotatingFileHandler
 import copy
@@ -41,6 +42,17 @@ from threading import Event, Lock, Thread
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from uuid import UUID, uuid4
 
+
+PRIVACY_NOTICE = (
+    "Prompts, documents and results are confidential. Operators must not publish, share, train on "
+    "or reuse them without authorization. Polaris sends work to selected Stars and may retry on "
+    "another Star. Use only trusted operators. A server administrator can modify software or copy data. "
+    "Star owners are responsible for their systems. Users are responsible for choosing the service and "
+    "submitting only authorized data. Constellation's maintainers do not operate independent deployments. "
+    "Applicable legal obligations remain in force. Polaris schedules cleanup 30 days after a task ends. "
+    "Updated Stars remove job content after confirmed delivery. External engines, backups and "
+    "administrator copies have separate retention policies."
+)
 
 LOG = logging.getLogger("star")
 MAX_MODEL_LIST_BYTES = 1_000_000
@@ -106,6 +118,8 @@ class Backend:
                 if response.status != 200:
                     raise ValueError(f"engine returned HTTP {response.status}")
                 payload = response.read(MAX_MODEL_LIST_BYTES + 1)
+            if not payload and path == "/history" and data is not None:
+                return {}
             if len(payload) > MAX_MODEL_LIST_BYTES:
                 raise ValueError("engine response too large")
             parsed = json.loads(payload)
@@ -543,6 +557,7 @@ class Jobs:
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             PRAGMA journal_mode=WAL;
+            PRAGMA secure_delete=ON;
             CREATE TABLE IF NOT EXISTS jobs (
                 job_id TEXT PRIMARY KEY, task_id TEXT UNIQUE NOT NULL, type TEXT,
                 service TEXT, model TEXT, status TEXT, created_at TEXT, started_at TEXT,
@@ -568,6 +583,25 @@ class Jobs:
                 self.db.execute("DELETE FROM jobs WHERE finished_at<?",
                                 ((datetime.now(UTC) - timedelta(days=7)).isoformat(),))
                 self.next_cleanup = time.monotonic() + 3600
+
+    def acknowledge(self, task_id: str, job_id: str) -> dict:
+        """Erase content after a committed delivery, keeping only a short-lived deduplication record."""
+        if not isinstance(task_id, str) or not isinstance(job_id, str):
+            raise RequestError(400, "invalid_receipt")
+        with self.lock:
+            row = self.db.execute("SELECT task_id,status,service FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row:
+                if row["task_id"] != task_id:
+                    raise RequestError(409, "receipt_mismatch")
+                if row["status"] not in ("completed", "failed", "cancelled"):
+                    raise RequestError(409, "job_not_finished")
+                if row["service"] is not None:
+                    with self.db:
+                        self.db.execute("""UPDATE jobs SET output=NULL,error=NULL,model=NULL,service=NULL,
+                            type=NULL,created_at=NULL,started_at=NULL WHERE job_id=?""", (job_id,))
+                    busy = self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+                    LOG.info("event=job_purged task_id=%s job_id=%s checkpoint_busy=%s", task_id, job_id, busy)
+        return {"task_id": task_id, "job_id": job_id, "status": "purged"}
 
     def submit(self, data: dict) -> dict:
         task_id = data["task_id"]
@@ -635,7 +669,8 @@ class Jobs:
         since = query.get("since", [""])[0]
         with self.lock:
             rows = self.db.execute("""SELECT job_id,task_id,task_id AS uuid,type,service,model,status,
-                created_at,started_at,finished_at FROM jobs WHERE (? IS NULL OR status=?) AND created_at>=?
+                created_at,started_at,finished_at FROM jobs WHERE (? IS NULL OR status=?)
+                AND coalesce(created_at,finished_at)>=?
                 ORDER BY rowid DESC LIMIT ?""", (status, status, since, limit))
             return [dict(row) for row in rows]
 
@@ -649,7 +684,7 @@ class Jobs:
                     return
                 self.db.execute("UPDATE jobs SET status='running', started_at=? WHERE job_id=?", (utc_now(), job_id))
             LOG.info("task_id=%s job_id=%s engine=%s status=running", data["task_id"], job_id, active.service)
-            result = self.generate(active, model, data, stop)
+            result = self.generate(active, model, {**data, "_job_id": job_id}, stop)
             result["timing"] = {"inference_ms": round((time.monotonic() - started) * 1000)}
             output = json.dumps(result, allow_nan=False)
         except TimeoutError:
@@ -684,7 +719,7 @@ class Jobs:
             return {"text": data.get("prompt", "mock"), "finish_reason": "stop", "usage": None}
         if active.service == "comfy":
             profile = self.server.engines.profiles["comfy", model]
-            return self.workflow(active.backend, profile, data["prompt"], timeout, stop)
+            return self.workflow(active.backend, profile, data["prompt"], timeout, stop, data["_job_id"])
 
         messages = data.get("messages", [{"role": "user", "content": data.get("prompt")}])
         payload = {**data.get("params", {}), "model": model, "messages": messages, "stream": False}
@@ -711,10 +746,15 @@ class Jobs:
         return {"text": text, "finish_reason": choice.get("finish_reason"),
                 "usage": raw.get("usage"), "raw": raw}
 
-    def workflow(self, backend: Backend, profile: Profile, text: str, timeout: int, stop: Event) -> dict:
+    def workflow(self, backend: Backend, profile: Profile, text: str, timeout: int, stop: Event, job_id: str) -> dict:
         graph = copy.deepcopy(profile.workflow)
         assert graph is not None
         graph[profile.prompt_node]["inputs"]["text"] = text
+        prefix = "Star-" + job_id
+        if profile.preset:
+            for node in graph.values():
+                if node["class_type"] in ("SaveImage", "SaveAnimatedWEBP"):
+                    node["inputs"]["filename_prefix"] = prefix
         deadline = time.monotonic() + timeout
         tls = self.server.upstream_tls
         try:
@@ -729,14 +769,51 @@ class Jobs:
             if isinstance(history, dict) and prompt_id in history:
                 entry = history[prompt_id]
                 status = entry.get("status", {})
+                if profile.preset and (status.get("completed") is True or status.get("status_str") == "error"):
+                    try:
+                        backend.json_call("/history", 5, tls, {"delete": [prompt_id]})
+                    except PROBE_ERRORS:
+                        LOG.warning("event=backend_history_cleanup_failed job_id=%s", job_id)
                 if status.get("status_str") == "error":
                     raise RequestError(502, "workflow_failed")
                 if status.get("completed") is True:
+                    if profile.preset and profile.directory:
+                        collect_media(profile.directory / "outputs", prefix, entry["outputs"])
                     return {"text": "", "finish_reason": "stop", "usage": None,
                             "prompt_id": prompt_id, "outputs": entry["outputs"]}
             stop.wait(0.5)
         raise TimeoutError
 
+
+
+def collect_media(directory: Path, prefix: str, outputs: dict) -> None:
+    """Transfer only files emitted by this preset job. Never follow backend-supplied paths."""
+    if directory.is_symlink() or not re.fullmatch(r"Star-[a-f0-9-]{36}", prefix):
+        raise ValueError("invalid output location")
+    remaining = 20 * 1024**2
+    files = []
+    try:
+        for node in outputs.values():
+            for image in node.get("images", []):
+                name = image.get("filename")
+                if (not isinstance(name, str) or not re.fullmatch(prefix + r"_[0-9]+_?\.(png|webp)", name)
+                        or image.get("subfolder") or image.get("type") != "output"):
+                    raise ValueError("unexpected managed output name")
+                path = directory / name
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError("invalid output file")
+                files.append(path)
+                with path.open("rb") as stream:
+                    content = stream.read(remaining + 1)
+                remaining -= len(content)
+                if remaining < 0:
+                    raise RequestError(502, "result_too_large")
+                image["data_base64"] = base64.b64encode(content).decode("ascii")
+        if not files:
+            raise ValueError("missing managed output")
+    finally:
+        for path in files:
+            path.unlink(missing_ok=True)
 
 
 class StarServer(ThreadingHTTPServer):
@@ -944,8 +1021,21 @@ class StarHandler(BaseHTTPRequestHandler):
             self.send_json(202, jobs.submit(data))
         elif path == "/v1/jobs" and self.command == "GET":
             self.send_json(200, {"items": jobs.list_jobs(parse_qs(query))})
+        elif self.command == "POST" and path.endswith("/ack"):
+            try:
+                receipt = json.loads(self.read_body())
+            except (ValueError, RecursionError):
+                raise RequestError(400, "invalid_receipt") from None
+            if not isinstance(receipt, dict) or set(receipt) != {"task_id"}:
+                raise RequestError(400, "invalid_receipt")
+            job_id = path.removeprefix("/v1/jobs/").removesuffix("/ack")
+            self.send_json(200, jobs.acknowledge(receipt["task_id"], job_id))
         elif path.startswith("/v1/jobs/") and self.command in {"GET", "DELETE"}:
-            self.send_json(200, jobs.get(path.removeprefix("/v1/jobs/"), cancel=self.command == "DELETE"))
+            job = jobs.get(path.removeprefix("/v1/jobs/"), cancel=self.command == "DELETE")
+            if self.command == "DELETE":
+                jobs.acknowledge(job["task_id"], job["job_id"])
+                job["output"] = None
+            self.send_json(200, job)
         else:
             raise RequestError(404, "route_not_found")
 
@@ -1050,7 +1140,7 @@ def worker_inventory(server: StarServer) -> dict:
                          "models": [{"id": name, "ready": True, "loaded": True, "types": kinds,
                                      "managed": False} for name in active.models]}]
         state = "busy" if busy == jobs.slots or engines.busy() else "available" if busy else "idle"
-        info: dict = {"status": "ready" if active else "unavailable",
+        info: dict = {"status": "ready" if active else "unavailable", "cleanup_ack": True,
                       "slots_total": jobs.slots, "slots_busy": busy, "services": services,
                       "service": active.service if active else None, "models": active.models if active else [],
                       "types": kinds if active else [], "state": state, "load": engines.load,
@@ -1876,6 +1966,7 @@ class WorkerClient:
 
 
 def pair_star(root: Path, ca: str | None) -> None:
+    print(PRIVACY_NOTICE)
     path = root / "pairing.json"
     if path.exists() and input("Replace existing pairing? [y/N]: ").lower().strip() not in ("y", "yes"):
         return
@@ -1927,7 +2018,9 @@ def worker_update(server: StarServer, reply: dict) -> dict:
             if any(r.get("output") for r in reports[:-1]):
                 reports.pop()
     action = reply.get("command")
-    if action == "execute":
+    if action == "purge":
+        reports.append(jobs.acknowledge(reply["task_id"], reply["job_id"]))
+    elif action == "execute":
         job = reply["job"]
         task_id = job["task_id"]
         if not isinstance(task_id, str) or str(UUID(task_id)) != task_id:
@@ -1943,6 +2036,7 @@ def worker_update(server: StarServer, reply: dict) -> dict:
             row = jobs.db.execute("SELECT job_id FROM jobs WHERE task_id=?", (reply["task_id"],)).fetchone()
         if row and reply.get("job_id") in (None, row[0]):
             jobs.get(row[0], cancel=True)
+            jobs.acknowledge(reply["task_id"], row[0])
         reports.append({"job_id": reply.get("job_id"), "task_id": reply["task_id"],
                         "status": "cancelled", "unstarted": row is None})
     elif action in ("activate", "refresh", "unload"):
@@ -1975,8 +2069,9 @@ def outbound_loop(server: StarServer, client: WorkerClient, stop: Event) -> None
                 LOG.info("event=worker_connected")
                 connected = True
             update = worker_update(server, reply)
+            del reply
             backoff = 1
-        except (RequestError, *PROBE_ERRORS, KeyError) as exc:
+        except (RequestError, *PROBE_ERRORS, KeyError, sqlite3.Error) as exc:
             connected = False
             if isinstance(exc, RequestError) and exc.status == 401:
                 LOG.error("event=worker_credentials_rejected")
@@ -2012,9 +2107,13 @@ def main() -> None:
     parser.add_argument("--mock-delay-ms", type=int, help="Use the test backend with this delay")
     parser.add_argument("--vision", action="store_true", help="Advertise vision for a vision-capable backend")
     add_management(parser)
+    parser.add_argument("--privacy", action="store_true", help="Display the data handling notice")
     parser.add_argument("--pair", action="store_true", help="Pair with Polaris over outbound HTTPS")
     parser.add_argument("--pair-ca", help="Optional trusted CA for pairing with a private Polaris origin")
     args = parser.parse_args()
+    if args.privacy:
+        print(PRIVACY_NOTICE)
+        return
     if args.pair:
         if args.dry_run or args.group or args.init:
             parser.error("run --pair separately")

@@ -179,6 +179,23 @@ def test_logs_rotate_and_tail(tmp_path, module, capsys, monkeypatch):
         handler.close()
 
 
+def test_media_transfer_stays_inside_job_directory(tmp_path):
+    prefix = "Star-" + str(star.uuid4())
+    output = tmp_path / (prefix + "_00001_.webp")
+    output.write_bytes(b"sample")
+    other = tmp_path / "keep.png"
+    other.write_bytes(b"unrelated")
+    image = {"filename": output.name, "subfolder": "", "type": "output"}
+    data = {"9": {"images": [image]}}
+    star.collect_media(tmp_path, prefix, data)
+    assert image["data_base64"] == "c2FtcGxl" and not output.exists()
+    for name in ("../keep.png", "keep.png", "Star-unrelated_00001_.png"):
+        image["filename"] = name
+        with pytest.raises(ValueError):
+            star.collect_media(tmp_path, prefix, data)
+    assert other.read_bytes() == b"unrelated"
+
+
 def test_setup_does_not_log_command_secrets(monkeypatch, caplog):
     def fail(args, **kw):
         assert "POLARIS_TOKEN" not in kw["env"]

@@ -1,7 +1,7 @@
 # Constellation — Project specification
 
 > Reference for developers and AI agents implementing the system.
-> Specification version 0.11 (draft), dated 2026-12-18.
+> Specification version 0.12 (draft), dated 2026-12-18.
 > The deployed queue uses the static registry and polling described in [the architecture](docs/architecture.md). Registration, heartbeats, completion events, node draining and aggregate info remain planned.
 
 ---
@@ -359,6 +359,10 @@ Sets the Star to `draining`. The Star finishes current tasks and stops receiving
 #### `GET /v1/health`
 Returns `{"status":"ok"}` without authentication for monitoring and reverse proxies.
 
+#### `GET /v1/privacy`
+
+Returns an unauthenticated summary of the [privacy notice](PRIVACY.md). The response contains no operational data.
+
 ### 5.2 Polaris Star API (used by Stars)
 
 Use the Polaris HTTPS origin on the public proxy (typically 443) or directly on 8440. The worker routes use separate credentials. No additional listener is required. This replaces separate registration, heartbeat and event calls for paired workers.
@@ -376,6 +380,8 @@ After fingerprint verification the operator issues an eight-digit one-time code.
 Authenticate using the individual Star bearer token. The request includes `inventory` in the same format as §6 status, optional `reports` with task and job IDs, and optional `ack` and `success` for a control command. Idle calls wait up to 25 seconds. Set `wait` to false for an immediate response. A worker is suspect after 30 seconds and offline after 60 seconds without contact. Each active assignment has a 90-second renewable lease, subject to the task timeout.
 
 The response carries `command` and a `watch` list of task and job ID pairs. Commands are `idle`, `drain`, `execute` with the §6 job payload, `cancel` with task and optional job ID, `activate` with a local profile target, `refresh`, and `unload`. Star sends job acceptance and subsequent job status or results in later calls. Assignment state survives restarts. Revocation returns 401. Only the authenticated worker's own assignments can be updated.
+
+Workers supporting delivery receipts set `inventory.cleanup_ack` to true. A `purge` command identifies a terminal job by `task_id` and `job_id`. Star clears its copy of the result and sends both identifiers with `status: purged`. Polaris retries until confirmation or receipt expiry.
 
 #### `POST /v1/stars/enroll` (legacy)
 
@@ -408,6 +414,10 @@ The worker extends the gateway readiness data in §6.1 with `slots_total`, `slot
 }
 ```
 `state` is `idle`, `available`, `busy`, `switching` or `degraded`. Active jobs include task ID, job ID, type, status, model, service and start time. Linux resource samples include optional CPU, RAM, thermal and GPU readings.
+
+#### `POST /v1/jobs/{job_id}/ack`
+
+Polaris sends the corresponding `task_id` after committing the terminal result. Star rejects mismatched IDs and unfinished work with 409. It clears content and returns both identifiers with `status: purged`. Repeated acknowledgements are safe.
 
 #### `POST /v1/activate`
 
@@ -584,7 +594,7 @@ python polaris.py stats
 - Per-key rate limiting for task creation, configurable with a default of 60 requests per minute.
 - A payload size limit of 1 MB by default.
 - Prompts and results can contain sensitive data. Log metadata such as IDs, sizes, and timings. An explicit debug flag can enable content logging when needed.
-- Configurable retention and periodic cleanup for Polaris tasks (default 30 days) and Star jobs (default 7 days).
+- Periodic cleanup of terminal Polaris tasks after 30 days. Remove Star content on confirmed delivery. Keep only the IDs, status and finish time for deduplication. Clean up remaining terminal records after seven days.
 
 ---
 
@@ -855,6 +865,7 @@ with httpx.Client(base_url=POLARIS, headers=HEADERS, verify="ca.crt") as c:
 | 0.9 | 2026-12-18 | Engine and model inventory, Linux load readings, managed profile switching, load-aware scheduling, Ollama and ComfyUI workers. |
 | 0.10 | 2026-12-18 | Optional Star hardware presets, model provisioning and local installation and runtime diagnostics. |
 | 0.11 | 2026-12-18 | Outbound HTTPS pairing, individual worker tokens, long polling, assignment leases and mixed legacy fleets. |
+| 0.12 | 2026-12-18 | Confidentiality notice, durable delivery receipts, worker content removal and inline media for managed presets. |
 | 0.8 | 2026-12-18 | User management, roles, time windows, cumulative request limits, admin registry updates and usage statistics. |
 | 0.7 | 2026-12-18 | Persistent queue and jobs, UUID and timestamp aliases, typed requests, automatic first-free routing, polling and individual client keys. |
 | 0.6 | 2026-12-11 | Polaris-managed certificate authority and one-time HTTPS enrollment for Stars. |

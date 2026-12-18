@@ -199,8 +199,14 @@ def test_pull_and_push_replay_and_reconnect(fleet):
         fleet.central()
         resumed = poll_worker(fleet, worker, token)
         report = star.worker_update(worker, resumed)
-        poll_worker(fleet, worker, token, report)
-        poll_worker(fleet, worker, token, report)
+        receipt = poll_worker(fleet, worker, token, report)
+        assert receipt["command"] == "purge"
+        assert worker.jobs.get(receipt["job_id"], cancel=False)["output"]["text"] == "outbound text"
+        assert poll_worker(fleet, worker, token, report) == receipt
+        confirmation = star.worker_update(worker, receipt)
+        assert worker.jobs.get(receipt["job_id"], cancel=False)["output"] is None
+        assert star.worker_update(worker, receipt) == confirmation
+        assert poll_worker(fleet, worker, token, confirmation)["command"] == "idle"
         result = fleet.read(path)
         assert result["status"] == "completed" and result["output"]["text"] == "outbound text"
         nodes = request(fleet.api, "GET", "/v1/stars?probe=true", "admin")["stars"]
@@ -469,8 +475,55 @@ def test_polaris_restart_and_result_retention(fleet):
     assert result["status"] == "completed" and result["output"]["text"] == "caffè"
     assert result["created_at"] <= result["datetime_start"] <= result["datetime_end"]
     assert result["prompt"] == "caffè" and result["type"] == "llm"
+    job = JOBS + "/" + result["job_id"]
+    until(lambda: request(node, "GET", job, "internal")["output"] is None)
     fleet.stop(node)
     assert fleet.read(path) == result
+
+
+def test_receipt_requires_matching_ids_and_completed_job(fleet):
+    node = fleet.node(delay=0.5)
+    task = {"task_id": str(uuid4()), "prompt": "private text 12984", "service": "mock"}
+    ack = request(node, "POST", JOBS, "internal", task, 202)
+    path = JOBS + "/" + ack["job_id"]
+    receipt = {"task_id": task["task_id"]}
+    request(node, "POST", path + "/ack", "internal", receipt, 409)
+    until(lambda: request(node, "GET", path, "internal")["status"] == "completed")
+    request(node, "POST", path + "/ack", "other", receipt, 401)
+    request(node, "POST", path + "/ack", "internal", {"task_id": str(uuid4())}, 409)
+    assert request(node, "GET", path, "internal")["output"]["text"] == task["prompt"]
+    for _ in range(2):
+        assert request(node, "POST", path + "/ack", "internal", receipt)["status"] == "purged"
+    assert request(node, "POST", JOBS, "internal", task, 202)["job_id"] == ack["job_id"]
+    assert request(node, "GET", path, "internal")["output"] is None
+    with node.jobs.lock:
+        assert node.jobs.db.execute("PRAGMA secure_delete").fetchone()[0] == 1
+        for file in fleet.path.glob("first.db*"):
+            assert task["prompt"].encode() not in file.read_bytes()
+
+
+def test_legacy_receipt_survives_client_purge_and_restart(fleet, monkeypatch):
+    node = fleet.node()
+    api = fleet.central()
+    original = fleet.probe.request
+
+    def offline(node, method, path, payload=None):
+        if path.endswith("/ack"):
+            raise TimeoutError
+        return original(node, method, path, payload)
+
+    monkeypatch.setattr(fleet.probe, "request", offline)
+    path = fleet.submit()
+    result = fleet.read(path, wait=5)
+    assert result["status"] == "completed"
+    job = JOBS + "/" + result["job_id"]
+    assert request(node, "GET", job, "internal")["output"]
+    request(api, "DELETE", path + "?purge=true", fleet.client)
+    fleet.stop(api)
+    monkeypatch.setattr(fleet.probe, "request", original)
+    api = fleet.central()
+    until(lambda: not request(node, "GET", job, "internal")["output"])
+    assert "confidential" in request(api, "GET", "/v1/privacy", "")["notice"]
 
 
 def test_lost_ack_and_full_node(fleet, monkeypatch):
@@ -480,10 +533,10 @@ def test_lost_ack_and_full_node(fleet, monkeypatch):
     accepted = []
 
     def unreliable(node, method, path, payload=None):
-        if method == "POST" and node.star_id == "first":
+        if method == "POST" and path == JOBS and node.star_id == "first":
             return 409, {"error": "no_free_slots"}
         status, reply = original(node, method, path, payload)
-        if method == "POST":
+        if method == "POST" and path == JOBS:
             accepted.append(reply["job_id"])
             if len(accepted) == 1:
                 raise TimeoutError
@@ -526,8 +579,20 @@ def test_lost_star_and_restart(fleet):
     assert request(restarted, "GET", JOBS + "/" + job, "internal")["error"]["code"] == "star_restarted"
 
 
-def test_hundred_tasks(fleet):
+def test_hundred_tasks(fleet, monkeypatch):
     nodes = [fleet.node(str(i), delay=0.15, slots=2) for i in range(3)]
+    # Measure slot usage at the worker. Delivery removes per-job start times.
+    timings = {node: [] for node in nodes}
+    original = star.Jobs.generate
+
+    def observe(jobs, *args):
+        started = time.monotonic()
+        try:
+            return original(jobs, *args)
+        finally:
+            timings[jobs.server].append((started, time.monotonic()))
+
+    monkeypatch.setattr(star.Jobs, "generate", observe)
     api = fleet.central(rate_limit=100)
     assert request(api, "GET", "/v1/health", "")["status"] == "ok"
     assert all(request(node, "GET", "/v1/health", "")["status"] == "ok" for node in nodes)
@@ -548,8 +613,7 @@ def test_hundred_tasks(fleet):
     items = request(api, "GET", PROMPTS + "?limit=100", fleet.client)["items"]
     assert len(items) == 100 and "prompt" not in items[0]
     for i, node in enumerate(nodes):
-        with node.jobs.lock:
-            rows = node.jobs.db.execute("SELECT started_at,finished_at FROM jobs").fetchall()
+        rows = timings[node]
         assert len(rows) == counts[str(i)]
         changes = [(start, 1) for start, _ in rows] + [(end, -1) for _, end in rows]
         running = 0
