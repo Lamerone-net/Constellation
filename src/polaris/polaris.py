@@ -357,6 +357,8 @@ class NodeProbe:
             if (type(total) is int and type(busy) is int and 0 <= busy <= total
                     and isinstance(types, list) and all(isinstance(t, str) for t in types)):
                 result.update(slots_total=total, slots_busy=busy, types=types)
+            if data.get("lend_only") is True and type(data.get("loan_timeout")) is int:
+                result["loan_timeout"] = max(1, min(86400, data["loan_timeout"]))
             services = data.get("services", [])
             if not isinstance(services, list):
                 raise ValueError("invalid service inventory")
@@ -602,6 +604,7 @@ class Postgres:
             if entry[0] != scope or (scope == "local" and entry[1] != self.node):
                 raise ValueError("database belongs to another node or visibility scope")
             self.execute(PG_SCHEMA)
+        install_policy(self)
 
 
 PG_SCHEMA = """
@@ -725,6 +728,7 @@ def federation_db(root: Path) -> Postgres:
     db = Postgres(config["dsn"], node_identity(root), federation=str(UUID(config["id"])))
     try:
         db.check_member()
+        install_policy(db)
     except BaseException:
         db.close()
         raise
@@ -813,7 +817,8 @@ def federation_command(root: Path, args: argparse.Namespace) -> dict:
                 "sequence": db.execute("SELECT coalesce(max(sequence),0) FROM event_log").fetchone()[0]}
 
 
-MIGRATION_TABLES = ("clients", "tasks", "assignments", "workers", "delivery_receipts")
+MIGRATION_TABLES = ("clients", "tasks", "assignments", "workers", "delivery_receipts",
+                    "organizations", "star_owners", "admissions", "compute_usage")
 
 
 def migrate_database(root: Path, dsn: str) -> dict:
@@ -839,10 +844,14 @@ def migrate_database(root: Path, dsn: str) -> dict:
             counts: dict[str, int] = {}
             with closing(sqlite_database(backup)) as old, pg:
                 if pg.execute("SELECT 1 FROM imports").fetchone() or any(
-                    pg.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in MIGRATION_TABLES
+                    pg.execute("SELECT 1 FROM organizations WHERE org_id<>'default' LIMIT 1"
+                               if table == "organizations" else f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+                    for table in MIGRATION_TABLES
                 ):
                     raise ValueError("migration requires an empty destination database")
                 for table in MIGRATION_TABLES:
+                    if table == "organizations":
+                        pg.execute("DELETE FROM organizations WHERE org_id='default'")
                     columns = [c[1] for c in old.execute(f"PRAGMA table_info({table})")]
                     target = {r[0] for r in pg.execute("""SELECT column_name FROM information_schema.columns
                             WHERE table_schema=current_schema() AND table_name=?""", (table,))}
@@ -958,6 +967,169 @@ secrets:
     print(json.dumps(migrate_database(root, dsn), indent=2))
 
 
+USER_LIMITS = {
+    # Default, minimum and maximum. A zero daily budget means unlimited.
+    "weight": (2, 1, 100), "max_pending": (10, 1, 10000), "max_running": (2, 1, 256),
+    "max_priority": (5, 0, 9), "daily_seconds": (0, 0, 86400000),
+}
+PROFILES = {"guest": (1, 3, 1, 3), "standard": (2, 10, 2, 5),
+            "premium": (4, 30, 4, 7), "professional": (8, 100, 8, 9)}
+ORG_LIMITS = {
+    "weight": (1, 1, 100), "max_pending": (100, 1, 100000), "max_running": (32, 1, 10000),
+    "max_shared_stars": (1, 0, 10000), "reserved_stars": (0, 0, 10000), "idle_seconds": (60, 0, 86400),
+    "max_external_seconds": (120, 1, 86400), "max_borrowed_stars": (1, 0, 10000),
+    "requests_per_minute": (300, 1, 100000),
+}
+SHARING = ("private", "idle", "reserved", "balanced", "donation")
+CLASSES = {"llm": "interactive", "vision": "standard", "image": "standard", "sound": "batch", "video": "batch"}
+CLASS_WEIGHTS = {"interactive": 50, "standard": 30, "batch": 20}
+ESTIMATE_MS = {"llm": 5000, "vision": 15000, "image": 30000, "sound": 60000, "video": 180000}
+
+
+def install_policy(db: Any) -> None:
+    """Upgrade prior SQLite and PostgreSQL deployments under the existing writer lock."""
+    postgres = isinstance(db, Postgres)
+    if postgres and db.execute("SELECT to_regclass('public.compute_usage')").fetchone()[0]:
+        return
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        def columns(table: str) -> set[str]:
+            if postgres:
+                return {r[0] for r in db.execute("""SELECT column_name FROM information_schema.columns
+                    WHERE table_schema='public' AND table_name=?""", (table,))}
+            return {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
+
+        for table, fields in {
+            "clients": {"org_id": "text NOT NULL DEFAULT 'default'",
+                        **{k: f"integer NOT NULL DEFAULT {v[0]}" for k, v in USER_LIMITS.items()}},
+            "tasks": {"org_id": "text NOT NULL DEFAULT 'default'", "provider_org": "text",
+                      "estimate_ms": "integer", "budget_s": "integer", "rate_milli": "integer DEFAULT 1000",
+                      "donated": "integer DEFAULT 0"},
+        }.items():
+            current = columns(table)
+            for key, definition in fields.items():
+                if key not in current:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {key} {definition}")
+        limits = ",".join(f"{key} integer NOT NULL DEFAULT {v[0]}" for key, v in ORG_LIMITS.items())
+        db.execute(f"""CREATE TABLE IF NOT EXISTS organizations (
+            org_id text PRIMARY KEY, sharing text NOT NULL DEFAULT 'private', balance_ms bigint DEFAULT 0,
+            {limits})""")
+        db.execute("INSERT INTO organizations(org_id) VALUES('default') ON CONFLICT DO NOTHING")
+        db.execute("""CREATE TABLE IF NOT EXISTS star_owners (
+            star_id text PRIMARY KEY, org_id text NOT NULL, rate_milli integer NOT NULL DEFAULT 1000,
+            private integer NOT NULL DEFAULT 0)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS admissions (
+            task_id text PRIMARY KEY, client_id text, org_id text, admitted_at text NOT NULL)""")
+        db.execute("CREATE INDEX IF NOT EXISTS recent_clients ON admissions(client_id, admitted_at)")
+        db.execute("CREATE INDEX IF NOT EXISTS recent_orgs ON admissions(org_id, admitted_at)")
+        db.execute("CREATE INDEX IF NOT EXISTS pending_org ON tasks(org_id,status)")
+        db.execute("""CREATE TABLE IF NOT EXISTS compute_usage (
+            task_id text PRIMARY KEY, client_id text, org_id text, provider_org text, star_id text,
+            service text, kind text, model_key text, elapsed_ms bigint, compute_ms bigint, estimate_ms bigint,
+            credit_ms bigint, flagged integer, completed_at text, status text)""")
+        db.execute("CREATE INDEX IF NOT EXISTS usage_time ON compute_usage(completed_at)")
+
+
+def validate_limits(data: dict, limits: dict) -> None:
+    for key, (_, low, high) in limits.items():
+        if key in data and (type(data[key]) is not int or not low <= data[key] <= high):
+            raise ApiError(400, "invalid_" + key)
+
+
+def organization(db: Any, name: str) -> dict:
+    if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", name):
+        raise ApiError(400, "invalid_organization")
+    row = db.execute("SELECT * FROM organizations WHERE org_id=?", (name,)).fetchone()
+    if not row:
+        raise ApiError(404, "unknown_organization")
+    return dict(row)
+
+
+def configure_org(db: Any, name: str, changes: dict) -> dict:
+    if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", name):
+        raise ApiError(400, "invalid_organization")
+    if changes.keys() - {*ORG_LIMITS, "sharing"} or changes.get("sharing", "private") not in SHARING:
+        raise ApiError(400, "invalid_sharing_policy")
+    validate_limits(changes, ORG_LIMITS)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("INSERT INTO organizations(org_id) VALUES(?) ON CONFLICT DO NOTHING", (name,))
+        if changes:
+            db.execute("UPDATE organizations SET " + ",".join(k + "=?" for k in changes) + " WHERE org_id=?",
+                       (*changes.values(), name))
+        return organization(db, name)
+
+
+def set_owner(db: Any, registry: Path, star: str, owner: str, rate: int, private: bool) -> dict:
+    if not 100 <= rate <= 10000:
+        raise ValueError("use a rate between 100 and 10000 thousandths")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        organization(db, owner)
+        if not db.execute("SELECT 1 FROM workers WHERE star_id=?", (star,)).fetchone() and (
+                bool(getattr(db, "federation", None)) or star not in load_registry(registry)):
+            raise ValueError("unknown Star")
+        if db.execute("SELECT 1 FROM assignments WHERE star_id=? AND state IN ('pending','active')", (star,)).fetchone():
+            raise ValueError("wait for the Star to finish outstanding work")
+        db.execute("""INSERT INTO star_owners(star_id,org_id,rate_milli,private) VALUES(?,?,?,?)
+            ON CONFLICT(star_id) DO UPDATE SET org_id=excluded.org_id,rate_milli=excluded.rate_milli,
+            private=excluded.private""", (star, owner, rate, int(private)))
+        return dict(db.execute("SELECT * FROM star_owners WHERE star_id=?", (star,)).fetchone())
+
+
+def compute_report(db: Any) -> dict:
+    accounts = []
+    supplied: Counter = Counter()
+    received: Counter = Counter()
+    for row in db.execute("""SELECT provider_org,org_id,sum(compute_ms) FROM compute_usage
+            WHERE provider_org<>org_id AND status='completed' AND flagged=0 GROUP BY provider_org,org_id"""):
+        supplied[row[0]] += int(row[2])
+        received[row[1]] += int(row[2])
+    for row in db.execute("SELECT org_id,balance_ms FROM organizations ORDER BY org_id"):
+        accounts.append({"org_id": row[0], "balance_cc": round(row[1] / 60000, 5),
+                         "provided_ms": supplied[row[0]], "received_ms": received[row[0]]})
+    samples = [dict(r) for r in db.execute("""SELECT star_id,service,kind,count(*) AS samples,
+        CAST(avg(elapsed_ms) AS bigint) AS mean_ms,CAST(sum(compute_ms) AS bigint) AS compute_ms,
+        CAST(sum(flagged) AS bigint) AS anomalies FROM compute_usage
+        GROUP BY star_id,service,kind ORDER BY star_id,service,kind""")]
+    return {"mode": "simulation", "accounts": accounts, "benchmarks": samples}
+
+
+def model_key(name: str | None) -> str:
+    return hashlib.sha256((name or "").encode()).hexdigest()[:20]
+
+
+def record_usage(db: Any, task_id: str, status: str, output: str | None, now: str) -> None:
+    task = db.execute("SELECT * FROM tasks WHERE uuid=?", (task_id,)).fetchone()
+    if not task or not task["dispatched_at"]:
+        return
+    wall = (datetime.fromisoformat(now) - datetime.fromisoformat(task["dispatched_at"])).total_seconds()
+    bound = max(1, min(round(max(wall, 0) * 1000), (task["budget_s"] or task["timeout_s"]) * 1000))
+    result = json.loads(output) if output else {}
+    timing = result.get("timing")
+    reported = timing.get("inference_ms") if isinstance(timing, dict) else None
+    valid = type(reported) is int and 0 <= reported <= bound + 1000
+    elapsed = max(1, min(reported, bound)) if valid and isinstance(reported, int) else bound
+    estimated = task["estimate_ms"] or ESTIMATE_MS[task["type"]]
+    flagged = int(status == "completed" and (not valid or elapsed > 5 * estimated))
+    cost = max(1, elapsed * (task["rate_milli"] or 1000) // 1000)
+    provider, owner = task["provider_org"] or task["org_id"], task["org_id"]
+    credit = cost if provider != owner and status == "completed" and not task["donated"] and not flagged else 0
+    service = task["service"]
+    if not service:
+        assignment = db.execute("SELECT service FROM assignments WHERE task_id=? AND star_id=?",
+                                (task_id, task["star_id"])).fetchone()
+        service = assignment[0] if assignment else None
+    inserted = db.execute("""INSERT INTO compute_usage
+        (task_id,client_id,org_id,provider_org,star_id,service,kind,model_key,elapsed_ms,compute_ms,
+         estimate_ms,credit_ms,flagged,completed_at,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT DO NOTHING""", (task_id, task["client_id"], owner, provider, task["star_id"],
+         service, task["type"], model_key(task["model"]), elapsed, cost, estimated, credit, flagged, now, status))
+    if inserted.rowcount and credit:
+        db.execute("UPDATE organizations SET balance_ms=balance_ms+? WHERE org_id=?", (credit, provider))
+        db.execute("UPDATE organizations SET balance_ms=balance_ms-? WHERE org_id=?", (credit, owner))
+
+
 def open_database(path: Path, *, federated: bool = False) -> Any:
     root = path.parent
     if federated:
@@ -968,6 +1140,7 @@ def open_database(path: Path, *, federated: bool = False) -> Any:
             scope = db.execute("SELECT scope,owner FROM deployment").fetchone()
             if not scope or scope != ("local", db.node):
                 raise ValueError("local database identity mismatch")
+            install_policy(db)
         except BaseException:
             db.close()
             raise
@@ -1028,11 +1201,12 @@ def sqlite_database(path: Path) -> sqlite3.Connection:
             db.execute("ALTER TABLE clients ADD COLUMN requests_used INTEGER NOT NULL DEFAULT 0")
             db.execute("""UPDATE clients SET requests_used=(
                 SELECT count(*) FROM tasks WHERE tasks.client_id=clients.client_id)""")
+    install_policy(db)
     return db
 
 
-USER_FIELDS = ("name", "role", "valid_from", "valid_until", "request_limit")
-USER_COLUMNS = "client_id,name,role,valid_from,valid_until,request_limit,requests_used"
+USER_FIELDS = ("name", "role", "valid_from", "valid_until", "request_limit", "org_id", *USER_LIMITS)
+USER_COLUMNS = "client_id,requests_used," + ",".join(USER_FIELDS)
 
 
 def timestamp(value: object) -> str | None:
@@ -1079,8 +1253,14 @@ def save_user(db: sqlite3.Connection, changes: dict, client_id: str | None = Non
         raise ApiError(400, "invalid_user_fields")
     with db:
         db.execute("BEGIN IMMEDIATE")
-        user = get_user(db, client_id) if client_id is not None else {"role": "user"}
+        user: dict = get_user(db, client_id) if client_id is not None else {
+            "role": "user", "org_id": "default", **{k: values[0] for k, values in USER_LIMITS.items()}}
+        if client_id and user["org_id"] != changes.get("org_id", user["org_id"]):
+            if db.execute("SELECT 1 FROM tasks WHERE client_id=? AND datetime_end IS NULL", (client_id,)).fetchone():
+                raise ApiError(409, "pending_user_jobs")
         user.update(changes)
+        validate_limits(user, USER_LIMITS)
+        organization(db, user["org_id"])
         name, role = user.get("name"), user.get("role")
         if not isinstance(name, str) or not name.strip() or len(name) > 128 or not name.isprintable():
             raise ApiError(400, "invalid_user_name")
@@ -1090,17 +1270,19 @@ def save_user(db: sqlite3.Connection, changes: dict, client_id: str | None = Non
         if limit is not None and (type(limit) is not int or not 0 <= limit < 2**63):
             raise ApiError(400, "invalid_request_limit")
         start, end = time_range(user.get("valid_from"), user.get("valid_until"))
-        fields = (name.strip(), role, start, end, limit)
+        fields = (name.strip(), role, start, end, limit, user["org_id"], *(user[k] for k in USER_LIMITS))
         if client_id is None:
             client_id, key = str(uuid4()), secrets.token_urlsafe(32)
             if getattr(db, "federation", ""):
                 key = "fed." + key
             digest = hashlib.sha256(key.encode()).hexdigest()
             db.execute("""INSERT INTO clients
-                (name,role,valid_from,valid_until,request_limit,client_id,digest) VALUES (?,?,?,?,?,?,?)""",
+                (name,role,valid_from,valid_until,request_limit,org_id,weight,max_pending,max_running,
+                 max_priority,daily_seconds,client_id,digest) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                        (*fields, client_id, digest))
             return {**get_user(db, client_id), "api_key": key}
-        db.execute("""UPDATE clients SET name=?,role=?,valid_from=?,valid_until=?,request_limit=?
+        db.execute("""UPDATE clients SET name=?,role=?,valid_from=?,valid_until=?,request_limit=?,org_id=?,
+                      weight=?,max_pending=?,max_running=?,max_priority=?,daily_seconds=?
                       WHERE client_id=?""", (*fields, client_id))
         return get_user(db, client_id)
 
@@ -1305,6 +1487,7 @@ def manage_worker(db: sqlite3.Connection, name: str, action: str) -> dict:
                 raise ValueError("disable this Star and wait for outstanding work before removing it")
             db.execute("UPDATE assignments SET state='closed' WHERE star_id=? AND state='cancel'", (name,))
             db.execute("DELETE FROM workers WHERE star_id=?", (name,))
+            db.execute("DELETE FROM star_owners WHERE star_id=?", (name,))
             return {"star_id": name, "status": "removed"}
         if action == "revoke":
             db.execute("UPDATE workers SET enabled=0,digest=NULL,command=NULL WHERE star_id=?", (name,))
@@ -1325,6 +1508,133 @@ def manage_worker(db: sqlite3.Connection, name: str, action: str) -> dict:
         if action == "info":
             result["inventory"] = json.loads(row["inventory"] or "{}")
         return result
+
+
+class FairRound:
+    """One scheduling pass. Charge active reservations before comparing waiting clients."""
+
+    def __init__(self, queue: TaskQueue) -> None:
+        db = queue.db
+        self.now = datetime.now(UTC)
+        self.organizations = {r["org_id"]: dict(r) for r in db.execute("SELECT * FROM organizations")}
+        self.owners = {r["star_id"]: dict(r) for r in db.execute("SELECT * FROM star_owners")}
+        self.online: Counter = Counter()
+        self.issued: Counter = Counter()
+        self.used: Counter = Counter()
+        self.daily: Counter = Counter()
+        self.loaned: dict[str, set] = {o: set() for o in self.organizations}
+        self.borrowed: dict[str, set] = {o: set() for o in self.organizations}
+        self.estimates: dict[tuple, int] = {}
+        hour = (self.now - timedelta(hours=1)).isoformat()
+        today = self.now.date().isoformat()
+        for row in db.execute("""SELECT org_id,client_id,kind,sum(compute_ms) AS charged FROM compute_usage
+                WHERE completed_at>=? GROUP BY org_id,client_id,kind""", (hour,)):
+            self.charge(row["org_id"], row["client_id"], row["kind"], int(row["charged"]))
+        for row in db.execute("""SELECT client_id,sum(elapsed_ms) FROM compute_usage
+                WHERE completed_at>=? GROUP BY client_id""", (today,)):
+            self.daily[row[0]] = int(row[1])
+        for row in db.execute("""SELECT star_id,kind,model_key,avg(elapsed_ms) FROM compute_usage
+                WHERE status='completed' AND flagged=0 AND completed_at>=?
+                GROUP BY star_id,kind,model_key HAVING count(*)>=3""", (today,)):
+            self.estimates[row[0], row[1], row[2]] = max(1, int(row[3]))
+        self.reserved: Counter = Counter()
+        for r in db.execute("""SELECT t.org_id,t.client_id,t.type,t.provider_org,t.estimate_ms,
+                t.rate_milli,t.budget_s,t.timeout_s,a.star_id AS assigned FROM tasks t JOIN assignments a ON t.uuid=a.task_id
+                WHERE a.state IN ('active','pending')"""):
+            self.reserve(r, r["assigned"], r["provider_org"] or r["org_id"],
+                         r["estimate_ms"] or ESTIMATE_MS[r["type"]], r["rate_milli"] or 1000,
+                         r["budget_s"] or r["timeout_s"])
+        self.free: dict[Star, int] = {}
+        self.loan_timeouts: dict[str, int] = {}
+        now = time.monotonic()
+        idle = set()
+        for star, info in queue.snapshot.items():
+            name = star.star_id
+            slots = info.get("slots_total", 0)
+            if info.get("loan_timeout"):
+                self.loan_timeouts[name] = info["loan_timeout"]
+            if slots and info.get("status") == "ready":
+                self.online[self.owner(name)] += 1
+            if (info.get("state") in ("switching", "busy")
+                    or any(engine.get("busy") for engine in info.get("services", []))):
+                continue
+            busy = max(info.get("slots_busy", 0), self.reserved[name])
+            if slots > busy:
+                self.free[star] = slots - busy
+                if busy == 0 and info.get("status") == "ready":
+                    idle.add(name)
+                    queue.idle_since.setdefault(name, now)
+        queue.idle_since = {k: v for k, v in queue.idle_since.items() if k in idle}
+        self.idle = {k: now - v for k, v in queue.idle_since.items()}
+
+    def owner(self, star: str) -> str:
+        return self.owners.get(star, {}).get("org_id", "default")
+
+    def charge(self, org: str, user: str, kind: str, cost: int) -> None:
+        self.used["org", org] += cost
+        self.used["client", user] += cost
+        self.used["class", user, CLASSES[kind]] += cost
+
+    def reserve(self, task: Any, star: str, provider: str, estimate: int, rate: int, budget: int) -> None:
+        org, user = task["org_id"], task["client_id"]
+        self.reserved[star] += 1
+        self.issued["org", org] += 1
+        self.issued["client", user] += 1
+        self.daily[user] += budget * 1000
+        self.charge(org, user, task["type"], max(1, estimate * rate // 1000))
+        if provider != org:
+            self.loaned[provider].add(star)
+            self.borrowed[org].add(star)
+
+    def remaining(self, task: dict) -> int:
+        org, user = task["org_id"], task["client_id"]
+        if (self.issued["client", user] >= task["max_running"]
+                or self.issued["org", org] >= self.organizations[org]["max_running"]):
+            return 0
+        if task["daily_seconds"]:
+            return min(task["timeout_s"], task["daily_seconds"] - (self.daily[user] + 999) // 1000)
+        return task["timeout_s"]
+
+    def order(self, task: dict) -> tuple:
+        org, user = task["org_id"], task["client_id"]
+        group = CLASSES[task["type"]]
+        age = (self.now - datetime.fromisoformat(task["created_at"])).total_seconds()
+        priority = min(task["priority"], task["max_priority"]) + int(age // 60)
+        return (self.used["org", org] / self.organizations[org]["weight"],
+                self.used["client", user] / task["weight"],
+                self.used["class", user, group] / CLASS_WEIGHTS[group],
+                -priority, task["created_at"], task["uuid"])
+
+    def placement(self, task: dict, star: str) -> tuple[int, int, int] | None:
+        budget = self.remaining(task)
+        if budget <= 0 or task["target_star"] not in (None, star):
+            return None
+        owner, org = self.owner(star), task["org_id"]
+        props = self.owners.get(star, {})
+        rate = props.get("rate_milli", 1000)
+        estimate = self.estimates.get((star, task["type"], model_key(task["model"])), ESTIMATE_MS[task["type"]])
+        if owner != org:
+            policy = self.organizations[owner]
+            mode = policy["sharing"]
+            if mode == "private" or props.get("private"):
+                return None
+            if self.reserved[star] or self.idle.get(star, -1) < policy["idle_seconds"]:
+                return None
+            maximum = min(self.online[owner] - policy["reserved_stars"], policy["max_shared_stars"])
+            if mode == "reserved":
+                maximum = min(maximum, self.online[owner] - 1)
+            if len(self.loaned[owner]) >= maximum:
+                return None
+            if len(self.borrowed[org]) >= self.organizations[org]["max_borrowed_stars"]:
+                return None
+            if mode == "balanced" and len(self.loaned[owner]) >= (self.online[owner] + 1) // 2:
+                return None
+            budget = min(budget, policy["max_external_seconds"])
+        if star in self.loan_timeouts:
+            budget = min(budget, self.loan_timeouts[star])
+        if (owner != org or star in self.loan_timeouts) and estimate > budget * 1000:
+            return None
+        return budget, min(estimate, budget * 1000), rate
 
 
 class TaskQueue:
@@ -1348,6 +1658,8 @@ class TaskQueue:
         self.snapshot: dict[Star, dict] = {}
         self.switch_backoff: dict[tuple[Star, str, str], float] = {}
         self.refresh_slots = False
+        self.idle_since: dict[str, float] = {}
+        self.last_switch: dict[Star, float] = {}
         self.thread = Thread(target=self.run, name="scheduler", daemon=True)
         self.thread.start()
 
@@ -1411,7 +1723,7 @@ class TaskQueue:
         task_id, job_id = report.get("task_id"), report.get("job_id")
         if not isinstance(task_id, str):
             raise ApiError(400, "invalid_report")
-        row = self.db.execute("""SELECT a.*, t.dispatched_at,t.timeout_s,t.status FROM assignments a
+        row = self.db.execute("""SELECT a.*, t.dispatched_at,coalesce(t.budget_s,t.timeout_s) AS timeout_s,t.status FROM assignments a
             JOIN tasks t ON t.uuid=a.task_id WHERE a.star_id=? AND a.task_id=?""", (name, task_id)).fetchone()
         if not row or row["state"] == "closed":
             return
@@ -1501,6 +1813,10 @@ class TaskQueue:
                     deadline = min(deadline, time.monotonic() + 2)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    if data.get("check_backlog") is True and row["enabled"]:
+                        pending = self.db.execute("""SELECT 1 FROM tasks WHERE status='queued'
+                            AND (target_star IS NULL OR target_star=?) LIMIT 1""", (name,)).fetchone()
+                        return {"command": "idle", "watch": watch, "backlog": bool(pending)}
                     return {"command": "idle" if row["enabled"] else "drain", "watch": watch}
                 self.changed.wait(min(remaining, 1))
             raise ApiError(503, "shutting_down")
@@ -1556,23 +1872,38 @@ class TaskQueue:
                             "created_at": replay["created_at"], "visibility": visibility}
             if row["request_limit"] is not None and row["requests_used"] >= row["request_limit"]:
                 raise ApiError(429, "request_limit_exceeded")
+            org = organization(self.db, row["org_id"])
+            if self.db.execute("SELECT count(*) FROM tasks WHERE client_id=? AND status='queued'",
+                               (client,)).fetchone()[0] >= row["max_pending"]:
+                raise ApiError(429, "user_queue_limit_exceeded")
+            if self.db.execute("SELECT count(*) FROM tasks WHERE org_id=? AND status='queued'",
+                               (row["org_id"],)).fetchone()[0] >= org["max_pending"]:
+                raise ApiError(429, "organization_queue_limit_exceeded")
             created = utc_now()
             since = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
-            recent = self.db.execute("SELECT count(*) FROM tasks WHERE client_id=? AND created_at>=?",
+            recent = self.db.execute("SELECT count(*) FROM admissions WHERE client_id=? AND admitted_at>=?",
                                      (client, since)).fetchone()[0]
             if recent >= self.rate_limit:
                 raise ApiError(429, "rate_limit_exceeded")
+            if self.db.execute("SELECT count(*) FROM admissions WHERE org_id=? AND admitted_at>=?",
+                               (row["org_id"], since)).fetchone()[0] >= org["requests_per_minute"]:
+                raise ApiError(429, "organization_rate_limit_exceeded")
+            if row["daily_seconds"] and self.db.execute("""SELECT coalesce(sum(elapsed_ms),0)
+                    FROM compute_usage WHERE client_id=? AND completed_at>=?""",
+                    (client, created[:10])).fetchone()[0] >= row["daily_seconds"] * 1000:
+                raise ApiError(429, "daily_compute_limit_exceeded")
             if self.db.execute("SELECT count(*) FROM tasks WHERE status='queued'").fetchone()[0] >= self.max_queue:
                 raise ApiError(429, "queue_full")
             self.db.execute("UPDATE clients SET requests_used=requests_used+1 WHERE client_id=?", (client,))
+            self.db.execute("INSERT INTO admissions VALUES(?,?,?,?)", (task_id, client, row["org_id"], created))
             self.db.execute("""INSERT INTO tasks
                 (uuid,client_id,type,prompt,messages,service,model,target_star,params,metadata,
-                 priority,timeout_s,status,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'queued',?)""",
+                 priority,timeout_s,status,created_at,org_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,?)""",
                 (task_id, client, kind, data.get("prompt"),
                  json.dumps(data["messages"]) if "messages" in data else None,
                  data.get("service"), data.get("model"), target,
                  json.dumps(data.get("params", {})), json.dumps(data.get("metadata", {})),
-                 data.get("priority", 5), data.get("timeout_s", 600), created))
+                 min(data.get("priority", 5), row["max_priority"]), data.get("timeout_s", 600), created, row["org_id"]))
             if request_key:
                 self.db.execute("INSERT INTO request_keys VALUES(?,?,?,?)", (client, request_key, task_id, fingerprint))
         LOG.info("task_id=%s status=queued type=%s", task_id, kind)
@@ -1637,9 +1968,11 @@ class TaskQueue:
 
     def finish(self, task_id: str, status: str, error: str | None = None, output: str | None = None) -> None:
         # Caller holds the transaction lock. A late reply cannot overwrite a terminal task.
+        now = utc_now()
         updated = self.db.execute("""UPDATE tasks SET status=?,error=?,output=?,datetime_end=?
-                           WHERE uuid=? AND datetime_end IS NULL""", (status, error, output, utc_now(), task_id))
+                           WHERE uuid=? AND datetime_end IS NULL""", (status, error, output, now, task_id))
         if updated.rowcount:
+            record_usage(self.db, task_id, status, output, now)
             known = {"timeout", "invalid_job", "star_unreachable", "star_restarted", "backend_unavailable",
                      "backend_rejected", "workflow_failed", "workflow_rejected", "invalid_backend_response",
                      "invalid_job_result", "result_too_large"}
@@ -1688,7 +2021,7 @@ class TaskQueue:
         pressure = sum(values) / len(values) if values else 50.0
         return -slots / info["slots_total"], pressure
 
-    def prepare(self, task: sqlite3.Row, free: dict[Star, int], excluded: set[str], demand: int) -> None:
+    def prepare(self, task: dict, free: dict[Star, int], excluded: set[str], demand: int) -> None:
         kind = task["type"]
         choices = []
         warm_slots = 0
@@ -1713,6 +2046,9 @@ class TaskQueue:
         if demand <= warm_slots:
             return
         for star, (service, model) in sorted(choices, key=lambda pair: self.rank(pair[0], free[pair[0]])):
+            # Avoid immediately undoing an expensive switch to expand an already warm pool.
+            if warm_slots and time.monotonic() - self.last_switch.get(star, -60) < 60:
+                continue
             payload = {"service": service, "model": model}
             try:
                 code, _ = self.activate(star, payload)
@@ -1721,6 +2057,7 @@ class TaskQueue:
             free[star] = 0
             LOG.info("event=activation star_id=%s http=%d", star.star_id, code)
             if code in (200, 202):
+                self.last_switch[star] = time.monotonic()
                 self.snapshot = {**self.snapshot, star: {**self.snapshot[star], "state": "switching",
                                  "status": "unavailable", "activation": {**payload, "status": "loading"}}}
                 self.refresh_slots = True
@@ -1756,6 +2093,10 @@ class TaskQueue:
                                             ((datetime.now(UTC) - timedelta(days=30)).isoformat(),))
                             self.db.execute("DELETE FROM delivery_receipts WHERE created_at<?",
                                             ((datetime.now(UTC) - timedelta(days=7)).isoformat(),))
+                            self.db.execute("DELETE FROM admissions WHERE admitted_at<?",
+                                            ((datetime.now(UTC) - timedelta(minutes=2)).isoformat(),))
+                            self.db.execute("DELETE FROM compute_usage WHERE completed_at<?",
+                                            ((datetime.now(UTC) - timedelta(days=30)).isoformat(),))
                         cleanup = now + 3600
                     self.poll(stars, pool)
                     with self.changed, self.db:
@@ -1775,6 +2116,10 @@ class TaskQueue:
                         self.refresh_slots = False
                         self.snapshot = dict(zip(stars.values(), pool.map(self.inspect_node, stars.values()), strict=True))
                         for star, info in self.snapshot.items():
+                            if info.get("status") == "ready" and not info.get("slots_busy"):
+                                self.idle_since.setdefault(star.star_id, time.monotonic())
+                            else:
+                                self.idle_since.pop(star.star_id, None)
                             if info.get("status") != previous.get(star, {}).get("status"):
                                 reason = info.get("reason")
                                 if reason not in ("tls_error", "timeout", "connection_error", "invalid_status_response",
@@ -1784,7 +2129,8 @@ class TaskQueue:
                                 LOG.info("event=probe star_id=%s status=%s reason=%s http=%s",
                                          star.star_id, info["status"], reason, info.get("http_status", "-"))
                         last_probe = time.monotonic()
-                    if waiting:
+                    if waiting and any(info.get("slots_total", 0) > info.get("slots_busy", 0)
+                                       for info in self.snapshot.values()):
                         self.schedule()
                 except Exception as exc:
                     if isinstance(self.db, Postgres):
@@ -1793,79 +2139,115 @@ class TaskQueue:
                     LOG.error("event=scheduler_failed error=%s", type(exc).__name__)
                 self.wake.wait(min(1.0, self.interval))
 
+    def claim(self, state: FairRound, row: dict, star: Star, plan: tuple[int, int, int]) -> dict | None:
+        """Reserve a destination before delivery. Revalidate admin policy under the writer lock."""
+        budget, estimate, rate = plan
+        task_id, name = row["uuid"], star.star_id
+        provider = state.owner(name)
+        with self.changed, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if isinstance(self.db, Postgres) and not self.db.leader:
+                return None
+            task = self.db.execute("""SELECT t.*,c.max_running,c.daily_seconds FROM tasks t
+                JOIN clients c ON t.client_id=c.client_id WHERE t.uuid=? AND t.status='queued'""",
+                (task_id,)).fetchone()
+            if not task or any(task[k] != row[k] for k in ("max_running", "daily_seconds", "org_id")):
+                return None
+            props = self.db.execute("SELECT * FROM star_owners WHERE star_id=?", (name,)).fetchone()
+            if (dict(props) if props else {}) != state.owners.get(name, {}):
+                return None
+            for org in {provider, row["org_id"]}:
+                policy = organization(self.db, org)
+                if any(policy[k] != state.organizations[org][k] for k in (*ORG_LIMITS, "sharing")):
+                    return None
+            if isinstance(star, PullStar):
+                eligible = self.db.execute("""SELECT 1 FROM workers WHERE star_id=? AND enabled=1
+                    AND last_seen>? AND command IS NULL""", (name, time.time() - 30)).fetchone()
+                if not eligible:
+                    state.free[star] = 0
+                    return None
+            service = self.snapshot[star]["service"]
+            reserved = self.db.execute("""INSERT INTO assignments
+                (task_id, star_id, service, state, updated_at) VALUES (?,?,?,'pending',?)
+                ON CONFLICT DO NOTHING""", (task_id, name, service, utc_now()))
+            if not reserved.rowcount:
+                return None
+            donated = int(state.organizations[provider]["sharing"] == "donation")
+            self.db.execute("""UPDATE tasks SET star_id=?,job_id=NULL,provider_org=?,
+                estimate_ms=?,rate_milli=?,budget_s=?,donated=? WHERE uuid=?""",
+                (name, provider, estimate, rate, budget, donated, task_id))
+            return {**dict(task), "budget_s": budget}
+
+    def place(self, state: FairRound, row: dict, local: bool, demand: int) -> bool:
+        if state.remaining(row) <= 0:
+            return False
+        free = state.free
+        excluded = {s.star_id for s in self.snapshot if state.owner(s.star_id) != row["org_id"]}
+        for star in sorted((s for s in free if free[s]), key=lambda node: self.rank(node, free[node])):
+            name = star.star_id
+            if (state.owner(name) == row["org_id"]) != local:
+                continue
+            info = self.snapshot[star]
+            plan = state.placement(row, name)
+            if not plan or not self.compatible(row, info, row["type"]):
+                continue
+            task = self.claim(state, row, star, plan)
+            if not task:
+                excluded.add(name)
+                continue
+            if self.dispatch(star, task, info["service"]):
+                budget, estimate, rate = plan
+                state.reserve(row, name, state.owner(name), estimate, rate, budget)
+                self.idle_since.pop(name, None)
+                free[star] -= 1
+                return True
+            free[star] = 0
+        if local:
+            self.prepare(row, free, excluded, demand)
+        return False
+
     def schedule(self) -> None:
         self.switch_backoff = {key: t for key, t in self.switch_backoff.items() if t > time.monotonic()}
-        with self.changed:
-            reserved_slots = dict(self.db.execute("""SELECT star_id,count(*) FROM assignments
-                WHERE state IN ('active','pending') GROUP BY star_id"""))
-            free = {}
-            for star, info in self.snapshot.items():
-                if (info.get("state") in ("switching", "busy")
-                        or any(engine.get("busy") for engine in info.get("services", []))):
-                    continue
-                busy = max(info.get("slots_busy", 0), reserved_slots.get(star.star_id, 0))
-                if info.get("slots_total", 0) > busy:
-                    free[star] = info["slots_total"] - busy
-            if not free:
-                return
-            waiting = self.db.execute("""SELECT uuid,service,model,type,target_star FROM tasks
-                WHERE status='queued' AND NOT EXISTS (SELECT 1 FROM assignments
-                WHERE task_id=tasks.uuid AND state='pending') ORDER BY priority DESC,created_at,rowid""").fetchall()
-        demand = Counter((row["service"], row["model"], row["type"], row["target_star"]) for row in waiting)
-        for row in waiting:
-            if self.stop.is_set() or not any(free.values()):
-                break
-            group = row["service"], row["model"], row["type"], row["target_star"]
-            remaining = demand[group]
-            demand[group] -= 1
-            excluded: set[str] = set()
-            for star in sorted(free, key=lambda node: self.rank(node, free[node])):
-                if not free[star] or row["target_star"] not in (None, star.star_id):
-                    continue
-                info = self.snapshot[star]
-                if not self.compatible(row, info, row["type"]):
-                    continue
-                task_id = row["uuid"]
-                with self.changed, self.db:
-                    if isinstance(self.db, Postgres) and not self.db.leader:
-                        return
-                    task = self.db.execute("SELECT * FROM tasks WHERE uuid=? AND status='queued'",
-                                           (task_id,)).fetchone()
-                    if not task:
+        with self.changed, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            state = FairRound(self)
+            waiting = [dict(r) for r in self.db.execute("""SELECT t.uuid,t.service,t.model,t.type,
+                t.target_star,t.org_id,t.client_id,t.priority,t.created_at,t.timeout_s,
+                c.weight,c.max_running,c.daily_seconds,c.max_priority FROM tasks t
+                JOIN clients c ON c.client_id=t.client_id WHERE t.status='queued'
+                AND NOT EXISTS (SELECT 1 FROM assignments WHERE task_id=t.uuid AND state='pending')""")]
+        free = state.free
+
+        def group(row: dict) -> tuple:
+            return tuple(row[k] for k in ("org_id", "service", "model", "type", "target_star"))
+
+        demand = Counter(group(row) for row in waiting)
+        # Try every eligible owner before considering a loan. Re-score after each
+        # reservation so a single burst cannot take every free slot in one pass.
+        for local in (True, False):
+            candidates = waiting.copy()
+            while candidates and any(free.values()) and not self.stop.is_set():
+                candidates.sort(key=state.order, reverse=True)
+                while candidates and any(free.values()) and not self.stop.is_set():
+                    row = candidates.pop()
+                    if self.place(state, row, local, demand[group(row)]):
+                        waiting.remove(row)
+                        demand[group(row)] -= 1
                         break
-                    # Persist the destination before sending. Replay the same UUID after a lost ACK.
-                    if isinstance(star, PullStar):
-                        eligible = self.db.execute("""SELECT 1 FROM workers WHERE star_id=? AND enabled=1
-                            AND last_seen>? AND command IS NULL""", (star.star_id, time.time() - 30)).fetchone()
-                        if not eligible:
-                            free[star] = 0
-                            continue
-                    reserved = self.db.execute("""INSERT INTO assignments
-                        (task_id, star_id, service, state, updated_at) VALUES (?,?,?,'pending',?) ON CONFLICT DO NOTHING""",
-                        (task_id, star.star_id, info["service"], utc_now()))
-                    if not reserved.rowcount:
-                        excluded.add(star.star_id)
-                        continue
-                    self.db.execute("UPDATE tasks SET star_id=?,job_id=NULL WHERE uuid=?", (star.star_id, task_id))
-                if self.dispatch(star, task, info["service"]):
-                    free[star] -= 1
-                    break
-                free[star] = 0
-            else:
-                self.prepare(row, free, excluded, remaining)
 
     @staticmethod
-    def payload(task: sqlite3.Row, service: str) -> dict:
+    def payload(task: dict | sqlite3.Row, service: str) -> dict:
         task_id = task["uuid"]
         payload = {"task_id": task_id, "uuid": task_id, "type": task["type"], "service": service,
-                   "model": task["model"], "params": json.loads(task["params"]), "timeout_s": task["timeout_s"]}
+                   "model": task["model"], "params": json.loads(task["params"]),
+                   "timeout_s": task["budget_s"] or task["timeout_s"]}
         if task["messages"]:
             payload["messages"] = json.loads(task["messages"])
         else:
             payload["prompt"] = task["prompt"]
         return payload
 
-    def dispatch(self, star: Star, task: sqlite3.Row, service: str) -> bool:
+    def dispatch(self, star: Star, task: dict | sqlite3.Row, service: str) -> bool:
         if isinstance(star, PullStar):
             with self.changed:
                 self.changed.notify_all()
@@ -1908,7 +2290,7 @@ class TaskQueue:
 
     def poll(self, stars: dict[str, Star], pool: ThreadPoolExecutor) -> None:
         with self.changed:
-            rows = self.db.execute("""SELECT a.*, t.dispatched_at,t.timeout_s,t.status FROM assignments a
+            rows = self.db.execute("""SELECT a.*, t.dispatched_at,coalesce(t.budget_s,t.timeout_s) AS timeout_s,t.status FROM assignments a
                 JOIN tasks t ON t.uuid=a.task_id WHERE a.state IN ('active','pending','cancel')""").fetchall()
             rows.extend(self.db.execute("""SELECT *, 'receipt' AS state FROM delivery_receipts
                 WHERE star_id NOT IN (SELECT star_id FROM workers)""").fetchall())
@@ -2056,7 +2438,7 @@ class PolarisServer(ThreadingHTTPServer):
         probe: NodeProbe | None, tls: ssl.SSLContext | None,
         authority: CertificateAuthority | None, star_token: str | None,
         *, poll_interval: float = 5, queue_timeout: int = 3600, max_queue: int = 10000,
-        max_attempts: int = 3, offline_after: float = 30, rate_limit: int = 60,
+        max_attempts: int = 3, offline_after: float = 30, rate_limit: int = 30,
     ) -> None:
         self.registry = registry
         self.authorization = f"Bearer {admin_token}".encode("ascii")
@@ -2141,6 +2523,8 @@ class PolarisHandler(BaseHTTPRequestHandler):
             LOG.warning("event=http_error status=%d", status)
         body = json.dumps(data).encode("utf-8")
         self.send_response(status)
+        if status == 429:
+            self.send_header("Retry-After", "30")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         if no_store:
@@ -2274,16 +2658,23 @@ class PolarisHandler(BaseHTTPRequestHandler):
                 self.identity(admin_only=True)
             try:
                 update_registry(self.server.registry, star_id, star)
+                if not star:
+                    with self.queue.changed, self.queue.db:
+                        self.queue.db.execute("DELETE FROM star_owners WHERE star_id=?", (star_id,))
             except UnknownStar:
                 raise ApiError(404, "star_not_found") from None
             except ValueError:
                 raise ApiError(500, "invalid_registry") from None
             self.queue.wake.set()
             return 200, asdict(star) if star else {"star_id": star_id, "status": "deleted"}
-        if path == "/v1/stats" and self.command == "GET":
+        if path in ("/v1/organizations", "/v1/compute", "/v1/stats") and self.command == "GET":
             # Use a separate WAL reader so reports do not block dispatch and polling.
             with closing(open_database(self.server.registry.with_name("polaris.db"),
                                        federated=self.queue.federated)) as db:
+                if path == "/v1/organizations":
+                    return 200, list_orgs(db)
+                if path == "/v1/compute":
+                    return 200, compute_report(db)
                 return 200, statistics(db, query.get("since"), query.get("until"))
         if path != "/v1/users" and not path.startswith("/v1/users/"):
             raise ApiError(404, "route_not_found")
@@ -2478,7 +2869,18 @@ def start_server(args: argparse.Namespace, registry: Path) -> None:
             pass
 
 
+def list_orgs(db: Any) -> dict:
+    return {"organizations": [dict(r) for r in db.execute("SELECT * FROM organizations ORDER BY org_id")],
+            "owners": [dict(r) for r in db.execute("SELECT * FROM star_owners ORDER BY star_id")]}
+
+
 def user_command(db: sqlite3.Connection, args: argparse.Namespace) -> dict:
+    if args.command == "organizations":
+        if args.action == "set":
+            return configure_org(db, args.org_id, {k: vars(args)[k] for k in (*ORG_LIMITS, "sharing") if k in vars(args)})
+        if args.action == "assign":
+            return set_owner(db, args.registry.resolve(), args.star_id, args.org_id, args.rate_milli, args.private)
+        return compute_report(db) if args.action == "report" else list_orgs(db)
     if args.command == "stats":
         return statistics(db, args.since, args.until)
     if args.action == "list":
@@ -2490,6 +2892,9 @@ def user_command(db: sqlite3.Connection, args: argparse.Namespace) -> dict:
     if args.action == "show":
         return get_user(db, args.client_id)
     changes = {key: vars(args)[key] for key in USER_FIELDS if key in vars(args)}
+    if hasattr(args, "profile"):
+        for key, value in zip(("weight", "max_pending", "max_running", "max_priority"), PROFILES[args.profile], strict=True):
+            changes.setdefault(key, value)
     for field in ("valid_from", "valid_until"):
         if changes.get(field) == "none":
             changes[field] = None
@@ -2620,7 +3025,7 @@ def main() -> None:
     serve.add_argument("--queue-timeout", type=int, default=3600, help="Maximum queue age in seconds")
     serve.add_argument("--max-queue-size", type=int, default=10000)
     serve.add_argument("--max-attempts", type=int, default=3)
-    serve.add_argument("--rate-limit", type=int, default=60, help="Prompt submissions per client per minute")
+    serve.add_argument("--rate-limit", type=int, default=30, help="Prompt submissions per client per minute")
 
     accounts = commands.add_parser("users", help="Manage users, roles and access limits")
     actions = accounts.add_subparsers(dest="action", required=True)
@@ -2635,6 +3040,25 @@ def main() -> None:
             command.add_argument("--valid-from", help="Inclusive ISO 8601 timestamp with timezone, or none")
             command.add_argument("--valid-until", help="Exclusive ISO 8601 timestamp with timezone, or none")
             command.add_argument("--requests", dest="request_limit", help="Total accepted prompts, or unlimited")
+            command.add_argument("--profile", choices=PROFILES)
+            command.add_argument("--org-id")
+            for key, (default, low, high) in USER_LIMITS.items():
+                command.add_argument("--" + key.replace("_", "-"), type=int, help=f"{low} to {high}, default {default}")
+
+    orgs = commands.add_parser("organizations", help="Manage compute sharing and inspect simulated balances")
+    actions = orgs.add_subparsers(dest="action", required=True)
+    actions.add_parser("list")
+    actions.add_parser("report")
+    command = actions.add_parser("set", argument_default=argparse.SUPPRESS)
+    command.add_argument("org_id")
+    command.add_argument("--sharing", choices=SHARING)
+    for key, (default, low, high) in ORG_LIMITS.items():
+        command.add_argument("--" + key.replace("_", "-"), type=int, help=f"{low} to {high}, default {default}")
+    command = actions.add_parser("assign")
+    command.add_argument("star_id")
+    command.add_argument("org_id")
+    command.add_argument("--rate-milli", type=int, default=1000, help="Relative compute rate in thousandths")
+    command.add_argument("--private", action="store_true", help="Never lend this Star")
 
     stats = commands.add_parser("stats", help="Summarize retained tasks by user, Star and type")
     stats.add_argument("--since", help="Inclusive creation timestamp with timezone")
@@ -2673,9 +3097,9 @@ def main() -> None:
     args = parser.parse_args(argv)
     try:
         registry = args.registry.resolve()
-        if args.federated and (args.command not in ("users", "keys", "stats", "stars")
-                               or getattr(args, "action", "") in ("set", "enroll")):
-            parser.error("use --federated with users, keys, stats or paired Star management")
+        if args.federated and (args.command not in ("users", "keys", "stats", "stars", "organizations")
+                               or (args.command == "stars" and args.action in ("set", "enroll"))):
+            parser.error("use --federated with users, organizations, keys, stats or paired Star management")
         if args.command == "request":
             result = federated_request(args.origin, token_from_env("API_KEY") or "",
                                        payload=None if args.task_id else json.load(sys.stdin), task_id=args.task_id,
@@ -2704,7 +3128,7 @@ def main() -> None:
             os.umask(0o077)
             configure_log(registry.parent, "polaris")
             start_server(args, registry)
-        elif args.command in ("users", "keys", "stats"):
+        elif args.command in ("users", "keys", "stats", "organizations"):
             with closing(open_database(registry.with_name("polaris.db"), federated=args.federated)) as db:
                 result = user_command(db, args)
             if args.command == "keys" and args.action == "revoke":
@@ -2733,6 +3157,8 @@ def main() -> None:
                     print(f"Saved node {star.star_id} to {registry}")
                 elif args.action == "remove" and args.star_id not in paired and not args.federated:
                     update_registry(registry, args.star_id, None)
+                    with db:
+                        db.execute("DELETE FROM star_owners WHERE star_id=?", (args.star_id,))
                     print(f"Removed node {args.star_id} from {registry}")
                 else:
                     print(json.dumps(manage_worker(db, args.star_id, args.action), indent=2))

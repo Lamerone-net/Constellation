@@ -548,6 +548,10 @@ class Jobs:
         self.server = server
         self.slots = slots
         self.busy = 0
+        self.idle_since = time.monotonic()
+        self.local_clear_until = 0.0
+        self.loan_delay = 60
+        self.loan_timeout = 120
         self.lock = Lock()
         self.stops: dict[str, Event] = {}
         self.next_cleanup = 0.0
@@ -566,6 +570,8 @@ class Jobs:
             CREATE INDEX IF NOT EXISTS job_age ON jobs(finished_at);
         """)
         with self.db:
+            if "scope" not in {r[1] for r in self.db.execute("PRAGMA table_info(jobs)")}:
+                self.db.execute("ALTER TABLE jobs ADD COLUMN scope TEXT NOT NULL DEFAULT ''")
             self.db.execute("""UPDATE jobs SET status='failed', error='star_restarted', finished_at=?
                                WHERE status IN ('accepted','running')""", (utc_now(),))
 
@@ -584,12 +590,13 @@ class Jobs:
                                 ((datetime.now(UTC) - timedelta(days=7)).isoformat(),))
                 self.next_cleanup = time.monotonic() + 3600
 
-    def acknowledge(self, task_id: str, job_id: str) -> dict:
+    def acknowledge(self, task_id: str, job_id: str, scope: str = "") -> dict:
         """Erase content after a committed delivery, keeping only a short-lived deduplication record."""
         if not isinstance(task_id, str) or not isinstance(job_id, str):
             raise RequestError(400, "invalid_receipt")
         with self.lock:
-            row = self.db.execute("SELECT task_id,status,service FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            row = self.db.execute("SELECT task_id,status,service FROM jobs WHERE job_id=? AND scope=?",
+                                  (job_id, scope)).fetchone()
             if row:
                 if row["task_id"] != task_id:
                     raise RequestError(409, "receipt_mismatch")
@@ -603,14 +610,23 @@ class Jobs:
                     LOG.info("event=job_purged task_id=%s job_id=%s checkpoint_busy=%s", task_id, job_id, busy)
         return {"task_id": task_id, "job_id": job_id, "status": "purged"}
 
-    def submit(self, data: dict) -> dict:
+    def lendable(self) -> bool:
+        # Called under the same lock as slot admission. Losing local contact fails closed.
+        now = time.monotonic()
+        return self.busy == 0 and self.local_clear_until > now >= self.idle_since + self.loan_delay
+
+    def submit(self, data: dict, scope: str = "") -> dict:
         task_id = data["task_id"]
         with self.lock:
             existing = self.db.execute(
-                "SELECT job_id, status FROM jobs WHERE task_id=?", (task_id,)
+                "SELECT job_id, status, scope FROM jobs WHERE task_id=?", (task_id,)
             ).fetchone()
             if existing:
-                return {**existing, "task_id": task_id, "uuid": task_id}
+                if existing["scope"] != scope:
+                    raise RequestError(409, "task_conflict")
+                return {"job_id": existing["job_id"], "status": existing["status"], "task_id": task_id, "uuid": task_id}
+            if scope and not self.lendable():
+                raise RequestError(409, "local_capacity_reserved")
             kind = data.get("type", "llm")
             engines = self.server.engines
             snapshot = self.server.ready_backends
@@ -635,24 +651,29 @@ class Jobs:
                 raise RequestError(400, "invalid_input")
             if not isinstance(params, dict) or type(timeout) is not int or not 1 <= timeout <= 86400:
                 raise RequestError(400, "invalid_parameters")
+            if scope:
+                data = {**data, "timeout_s": min(timeout, self.loan_timeout)}
             job_id = str(uuid4())
             with self.db:
                 self.db.execute("""INSERT INTO jobs
-                    (job_id, task_id, type, service, model, status, created_at)
-                    VALUES (?,?,?,?,?,'accepted',?)""", (job_id, task_id, kind, active.service, model, utc_now()))
+                    (job_id, task_id, type, service, model, status, created_at, scope)
+                    VALUES (?,?,?,?,?,'accepted',?,?)""", (job_id, task_id, kind, active.service, model, utc_now(), scope))
             stop = self.stops[job_id] = Event()
             self.busy += 1
             Thread(target=self.run, args=(job_id, active, model, data, stop), daemon=True).start()
             return {"job_id": job_id, "task_id": task_id, "uuid": task_id, "status": "accepted"}
 
-    def get(self, job_id: str, *, cancel: bool) -> dict:
+    def get(self, job_id: str, *, cancel: bool, scope: str = "") -> dict:
         with self.lock, self.db:
+            if not self.db.execute("SELECT 1 FROM jobs WHERE job_id=? AND scope=?", (job_id, scope)).fetchone():
+                raise RequestError(404, "job_not_found")
             if cancel:
                 self.db.execute("""UPDATE jobs SET status='cancelled', finished_at=?
                                    WHERE job_id=? AND status IN ('accepted','running')""", (utc_now(), job_id))
                 if job_id in self.stops:
                     self.stops[job_id].set()
-            row = self.db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            row = dict(self.db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone())
+            row.pop("scope")
             if row is None:
                 raise RequestError(404, "job_not_found")
             return {**row, "uuid": row["task_id"], "output": json.loads(row["output"]) if row["output"] else None,
@@ -669,7 +690,7 @@ class Jobs:
         since = query.get("since", [""])[0]
         with self.lock:
             rows = self.db.execute("""SELECT job_id,task_id,task_id AS uuid,type,service,model,status,
-                created_at,started_at,finished_at FROM jobs WHERE (? IS NULL OR status=?)
+                created_at,started_at,finished_at FROM jobs WHERE scope='' AND (? IS NULL OR status=?)
                 AND coalesce(created_at,finished_at)>=?
                 ORDER BY rowid DESC LIMIT ?""", (status, status, since, limit))
             return [dict(row) for row in rows]
@@ -698,6 +719,7 @@ class Jobs:
         finally:
             with self.lock:
                 self.busy -= 1
+                self.idle_since = time.monotonic()
                 del self.stops[job_id]
                 if self.closing and not self.stops:
                     self.db.close()
@@ -1123,12 +1145,12 @@ class StarHandler(BaseHTTPRequestHandler):
             connection.close()
 
 
-def worker_inventory(server: StarServer) -> dict:
+def worker_inventory(server: StarServer, scope: str = "") -> dict:
     jobs, engines = server.jobs, server.engines
     with jobs.lock:
         busy, snapshot = jobs.busy, server.ready_backends
         active_jobs = jobs.db.execute("""SELECT job_id,task_id,type,service,model,status,started_at
-            FROM jobs WHERE status IN ('accepted','running')""").fetchall()
+            FROM jobs WHERE scope=? AND status IN ('accepted','running')""", (scope,)).fetchall()
         active = snapshot[0] if len(snapshot) == 1 and not engines.requested else None
         services = list(engines.services.values())
         kinds = server.types
@@ -1149,6 +1171,12 @@ def worker_inventory(server: StarServer) -> dict:
             info.update(state="switching" if engines.requested else "degraded",
                         reason="engine_switching" if engines.requested else StarHandler.unavailable_reason(snapshot),
                         ready_services=[item.service for item in snapshot])
+        if scope:
+            # A secondary queue sees one warm slot and only its own job IDs.
+            info.update(slots_total=1, slots_busy=int(not jobs.lendable()), lend_only=True,
+                        services=[], activation={}, load={}, loan_timeout=jobs.loan_timeout)
+            if info["slots_busy"]:
+                info.update(state="busy")
     return info
 
 
@@ -1993,9 +2021,17 @@ class WorkerClient:
             connection.close()
 
 
-def pair_star(root: Path, ca: str | None, federated: bool = False) -> None:
+def pair_star(root: Path, ca: str | None, federated: bool = False, share_idle: bool = False,
+              idle_seconds: int = 60, max_external_seconds: int = 120) -> None:
     print(PRIVACY_NOTICE)
-    path = root / "pairing.json"
+    path = root / ("sharing.json" if share_idle else "pairing.json")
+    if share_idle:
+        primary = load_pairing(root / "pairing.json")
+        if not federated or primary.federated:
+            raise ValueError("pair with a local Polaris first, then use --pair --federated --share-idle")
+        if not 0 <= idle_seconds <= 86400 or not 1 <= max_external_seconds <= 86400:
+            raise ValueError("idle and external time limits must be within one day")
+        print("Offer one idle slot to trusted federation members. Only the local Polaris can switch engines.")
     if path.exists() and input("Replace existing pairing? [y/N]: ").lower().strip() not in ("y", "yes"):
         return
     origin = input("Polaris HTTPS hostname or URL: ").strip().rstrip("/")
@@ -2029,20 +2065,33 @@ def pair_star(root: Path, ca: str | None, federated: bool = False) -> None:
             trusted = input("Allow failover to these endpoints? [y/N]: ").lower().strip() in ("yes", "y")
             config.update(federation_id=str(UUID(result["federation_id"])),
                           origins=result["origins"] if trusted else [])
+        if share_idle:
+            config.update(primary=hashlib.sha256(primary.token.encode()).hexdigest(),
+                          idle_seconds=idle_seconds, max_external_seconds=max_external_seconds)
         write_json(path, config)
         LOG.info("event=paired star_id=%s", name)
         print(f"Paired {name}. Start or restart Star to switch to outbound mode.")
         return
 
 
-def worker_update(server: StarServer, reply: dict) -> dict:
+def load_pairing(path: Path) -> WorkerClient:
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(saved, dict) or not isinstance(saved.get("url"), str) or
+            not isinstance(saved.get("token"), str) or not re.fullmatch("[0-9a-f]{64}", saved["token"])):
+        raise ValueError(f"invalid {path.name}")
+    return WorkerClient(saved["url"], ssl.create_default_context(cafile=saved.get("ca")), saved["token"],
+                        federated=bool(saved.get("federation_id")), federation_id=saved.get("federation_id", ""),
+                        origins=saved.get("origins"))
+
+
+def worker_update(server: StarServer, reply: dict, scope: str = "") -> dict:
     reports: list[dict] = []
     update: dict = {"reports": reports}
     jobs = server.jobs
     for pair in reply.get("watch", []):
         job_id = pair["job_id"]
         try:
-            job = jobs.get(job_id, cancel=False)
+            job = jobs.get(job_id, cancel=False, scope=scope)
             if job["task_id"] != pair["task_id"]:
                 raise RequestError(404, "job_not_found")
         except RequestError:
@@ -2055,27 +2104,31 @@ def worker_update(server: StarServer, reply: dict) -> dict:
                 reports.pop()
     action = reply.get("command")
     if action == "purge":
-        reports.append(jobs.acknowledge(reply["task_id"], reply["job_id"]))
+        reports.append(jobs.acknowledge(reply["task_id"], reply["job_id"], scope))
     elif action == "execute":
         job = reply["job"]
         task_id = job["task_id"]
         if not isinstance(task_id, str) or str(UUID(task_id)) != task_id:
             raise ValueError("invalid assignment")
         try:
-            reports.append(jobs.submit(job))
+            reports.append(jobs.submit(job, scope))
         except RequestError as exc:
             reports.append({"task_id": task_id, "status": "rejected", "http": exc.status})
             LOG.warning("event=job_rejected task_id=%s error=%s", task_id, exc.code)
             time.sleep(0.5)
     elif action == "cancel":
         with jobs.lock:
-            row = jobs.db.execute("SELECT job_id FROM jobs WHERE task_id=?", (reply["task_id"],)).fetchone()
+            row = jobs.db.execute("SELECT job_id FROM jobs WHERE task_id=? AND scope=?",
+                                  (reply["task_id"], scope)).fetchone()
         if row and reply.get("job_id") in (None, row[0]):
-            jobs.get(row[0], cancel=True)
-            jobs.acknowledge(reply["task_id"], row[0])
+            jobs.get(row[0], cancel=True, scope=scope)
+            jobs.acknowledge(reply["task_id"], row[0], scope)
         reports.append({"job_id": reply.get("job_id"), "task_id": reply["task_id"],
                         "status": "cancelled", "unstarted": row is None})
     elif action in ("activate", "refresh", "unload"):
+        if scope:
+            update.update(success=False, ack=reply["command_id"])
+            return update
         try:
             if action == "activate":
                 server.engines.request(reply["target"])
@@ -2093,21 +2146,40 @@ def worker_update(server: StarServer, reply: dict) -> dict:
     return update
 
 
-def outbound_loop(server: StarServer, client: WorkerClient, stop: Event) -> None:
+def outbound_loop(server: StarServer, client: WorkerClient, stop: Event,
+                  sharing: bool = False, scope: str = "") -> None:
     update: dict = {}
     backoff = 1
     connected = False
     while not stop.is_set():
         try:
-            server.service_actions()
-            reply = client.post("poll", {**update, "inventory": worker_inventory(server)})
+            if not scope:
+                server.service_actions()
+            data = {**update, "inventory": worker_inventory(server, scope)}
+            if sharing:
+                data.update(wait=False, check_backlog=not scope)
+            reply = client.post("poll", data)
+            if sharing and not scope:
+                with server.jobs.lock:
+                    now = time.monotonic()
+                    if reply.get("command") == "idle" and reply.get("backlog") is False:
+                        if server.jobs.local_clear_until < now:
+                            server.jobs.idle_since = now
+                        server.jobs.local_clear_until = now + 4
+                    else:
+                        server.jobs.local_clear_until = 0
             if not connected:
                 LOG.info("event=worker_connected")
                 connected = True
-            update = worker_update(server, reply)
+            update = worker_update(server, reply, scope)
+            if sharing and reply.get("command") in ("idle", "drain"):
+                stop.wait(1)
             del reply
             backoff = 1
         except (RequestError, *PROBE_ERRORS, KeyError, sqlite3.Error) as exc:
+            if sharing and not scope:
+                with server.jobs.lock:
+                    server.jobs.local_clear_until = 0
             connected = False
             if isinstance(exc, RequestError) and exc.status == 401:
                 LOG.error("event=worker_credentials_rejected")
@@ -2146,10 +2218,15 @@ def main() -> None:
     parser.add_argument("--privacy", action="store_true", help="Display the data handling notice")
     parser.add_argument("--pair", action="store_true", help="Pair with Polaris over outbound HTTPS")
     parser.add_argument("--federated", action="store_true", help="Pair with the shared worker queue")
+    parser.add_argument("--share-idle", action="store_true", help="Keep local pairing and offer one idle slot")
+    parser.add_argument("--idle-seconds", type=int, default=60, help="Idle time before offering a shared slot")
+    parser.add_argument("--max-external-seconds", type=int, default=120, help="Maximum shared job timeout")
     parser.add_argument("--pair-ca", help="Optional trusted CA for pairing with a private Polaris origin")
     args = parser.parse_args()
     if args.federated and not args.pair:
         parser.error("--federated requires --pair")
+    if args.share_idle and not args.federated:
+        parser.error("--share-idle requires --pair --federated")
     if args.privacy:
         print(PRIVACY_NOTICE)
         return
@@ -2158,7 +2235,7 @@ def main() -> None:
             parser.error("run --pair separately")
         try:
             configure_log(ROOT, "star-setup")
-            pair_star(ROOT, args.pair_ca, args.federated)
+            pair_star(ROOT, args.pair_ca, args.federated, args.share_idle, args.idle_seconds, args.max_external_seconds)
         except (RequestError, ValueError, OSError, EOFError, http.client.HTTPException) as exc:
             LOG.error("event=pairing_failed error=%s http=%s", type(exc).__name__, getattr(exc, "status", None))
             parser.exit(1, f"Pairing failed: {exc}\n")
@@ -2199,14 +2276,19 @@ def main() -> None:
     try:
         configure_log(args.db.resolve().parent, "star")
         client = None
+        secondary = None
+        sharing_file = ROOT / "sharing.json"
         if pairing_file.exists():
-            saved = json.loads(pairing_file.read_text(encoding="utf-8"))
-            if (not isinstance(saved, dict) or not isinstance(saved.get("url"), str) or
-                    not isinstance(saved.get("token"), str) or not re.fullmatch("[0-9a-f]{64}", saved["token"])):
-                raise ValueError("invalid pairing.json")
-            client = WorkerClient(saved["url"], ssl.create_default_context(cafile=saved.get("ca")), saved["token"],
-                                  federated=bool(saved.get("federation_id")), federation_id=saved.get("federation_id", ""),
-                                  origins=saved.get("origins"))
+            client = load_pairing(pairing_file)
+            if sharing_file.exists() and not client.federated:
+                shared = json.loads(sharing_file.read_text(encoding="utf-8"))
+                if shared.get("primary") == hashlib.sha256(client.token.encode()).hexdigest():
+                    secondary = load_pairing(sharing_file)
+                    if (not secondary.federated or type(shared.get("idle_seconds")) is not int
+                            or not 0 <= shared["idle_seconds"] <= 86400
+                            or type(shared.get("max_external_seconds")) is not int
+                            or not 1 <= shared["max_external_seconds"] <= 86400):
+                        raise ValueError("invalid sharing.json")
         token = get_token("POLARIS_TOKEN") if not client else secrets.token_hex(32)
         if token is None:
             raise ValueError("set POLARIS_TOKEN")
@@ -2256,10 +2338,18 @@ def main() -> None:
         stop = Event()
         monitor = Thread(target=server.monitor_backends, args=(stop,), daemon=True, name="backend-monitor")
         monitor.start()
+        lender = None
         try:
             if client:
                 LOG.info("event=outbound_start profiles=%d", len(profiles))
-                outbound_loop(server, client, stop)
+                if secondary:
+                    server.jobs.loan_delay = shared["idle_seconds"]
+                    server.jobs.loan_timeout = shared["max_external_seconds"]
+                    scope = hashlib.sha256(secondary.token.encode()).hexdigest()
+                    lender = Thread(target=outbound_loop, args=(server, secondary, stop, True, scope),
+                                    name="idle-sharing", daemon=True)
+                    lender.start()
+                outbound_loop(server, client, stop, lender is not None)
             else:
                 LOG.info("event=listening port=%d tls=%s profiles=%d", args.port, bool(server_tls), len(profiles))
                 server.serve_forever()
@@ -2267,6 +2357,8 @@ def main() -> None:
             pass
         finally:
             stop.set()
+            if lender:
+                lender.join()
             server.engines.wake.set()
 
 

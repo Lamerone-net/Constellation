@@ -74,6 +74,14 @@ Section 12 of the specification lists the information to gather about DS4, Unslo
 
 **Consequences.** A disconnected node can serve its local queue. Federated writes depend on a fenced primary and an eligible synchronous replica. Physical replication copies the entire dedicated database cluster. Admission checks cannot replace database leader election. Test concurrent submission, replica visibility, lost connectivity, gateway handoff, deletion, restart recovery and separation of local data. See the [operator guide](federation.md).
 
+## ADR-009 — Protect owner capacity and share idle compute by consent
+
+**Accepted 2026-12-18.** A burst from one client could fill the queue or occupy every worker. Submission time alone also gives no protection to the member contributing most of the hardware.
+
+**Decision.** Apply transactional admission limits, compare recent weighted compute by organization, user and workload class, and reserve pending slots. Attempt owner work first. Lend idle capacity only under an explicit policy. A second outbound pairing requires fresh local clearance and can use only a compatible running engine. Keep compute credits in simulation.
+
+**Consequences.** A running external job can delay its owner until completion or timeout. Private queues keep their own data. Federation members still trust one another with shared payloads. Validate bursts, owner recovery, quota races, pairing isolation, cancellation, idempotent accounting and restart under [the scheduling contract](sharing.md).
+
 ## ADR format
 
 Use an `ADR-NNN` title for each decision and include **status and date**, **context**, **decision**, and **consequences**. Link the relevant sections of the specification and identify what to verify if the decision affects the implementation.

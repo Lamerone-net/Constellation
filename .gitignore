@@ -34,6 +34,7 @@ cert.crt
 stars.json
 engines.json
 pairing.json
+sharing.json
 polaris.id
 polaris.id.lock
 postgres.dsn

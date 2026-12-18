@@ -156,6 +156,8 @@ def test_federated_failover_and_isolation(cluster, tmp_path):
         assert user["api_key"].startswith("fed.")
         with db:
             db.execute("INSERT INTO workers(star_id,digest) VALUES('test','token')")
+        p.configure_org(db, "provider", {"sharing": "idle", "idle_seconds": 0})
+        p.set_owner(db, a / "stars.json", "test", "provider", 1000, False)
     client = user["client_id"]
     payload = {"prompt": "shared test", "visibility": "federated"}
     state = {"inventory": {"status": "ready", "cleanup_ack": True, "slots_total": 1, "slots_busy": 0, "types": ["llm"],
@@ -178,10 +180,13 @@ def test_federated_failover_and_isolation(cluster, tmp_path):
             assert second.detail(client, task, 0, True, False, False)["status"] == "dispatched"
     with shared_queue(a) as restarted:
         wait_for(lambda: restarted.db.leader)
-        job.update(status="completed", output={"text": "answer", "usage": {"prompt_tokens": 2}})
+        job.update(status="completed", output={"text": "answer", "usage": {"prompt_tokens": 2},
+                                               "timing": {"inference_ms": 10}})
         assert restarted.exchange("token", {**state, "reports": [job]})["command"] == "purge"
         with closing(p.federation_db(b)) as reader:
             assert p.statistics(reader)["totals"]["input_tokens"] == 2
+            assert p.compute_report(reader)["accounts"][1]["balance_cc"] > 0
+            assert reader.execute("SELECT count(*) FROM admissions WHERE client_id=?", (client,)).fetchone()[0] == 1
         restarted.detail(client, task, 0, True, True, True)
     with psycopg.connect(cluster.replica) as replica:
         assert not replica.execute("SELECT 1 FROM tasks").fetchone()
@@ -193,6 +198,11 @@ def test_federated_failover_and_isolation(cluster, tmp_path):
             p.federation_db(a)
     finally:
         cluster.start("replica")
+    # pg_ctl can return as soon as the standby accepts connections, before
+    # the primary sees it streaming as a synchronous voter.
+    with psycopg.connect(cluster.federation, autocommit=True) as primary:
+        wait_for(lambda: primary.execute("""SELECT 1 FROM pg_stat_replication
+            WHERE state='streaming' AND sync_state='quorum'""").fetchone())
     with closing(p.federation_db(a)) as resumed:
         assert resumed.execute("SELECT count(*) FROM members").fetchone()[0] == 2
         assert resumed.execute("SELECT count(*) FROM tombstones WHERE entity_id=?", (task,)).fetchone()[0] == 1

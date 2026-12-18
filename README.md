@@ -10,6 +10,8 @@ Constellation gives clients one REST API for running inference across local mach
 
 **[PostgreSQL and federation guide](docs/federation.md)** · Keep requests local by default. Share selected work through a separate replicated database with automatic scheduler handoff, client retries and optional Star failover.
 
+**[Queue limits and compute sharing](docs/sharing.md)** · Keep your Stars private, reserve capacity for your team or lend one idle machine to a trusted partner. Polaris compares recent compute use across organizations, users and workload classes. The owner gets first choice when a Star becomes free.
+
 [Install on Linux](#install-on-linux) · [Star setup](#set-up-a-star) · [Diagnostics](#diagnose-an-installation-or-job) · [Send a prompt](#send-a-prompt-through-polaris) · [Configure engine switching](#configure-engine-switching) · [Manage users and statistics](#manage-users-and-statistics)
 
 ## How it works
@@ -250,7 +252,19 @@ Send either a text `prompt` or a `messages` array. Use optional `service`, `mode
 
 Star advertises `llm` by default. For vision, send the backend's native multimodal chat messages and use a vision profile or a model that advertises vision. The `--vision` flag provides a fallback for older catalogs. ComfyUI handles `image` and `video` through local workflows. For a local simulation, start Star with `--mock-delay-ms 500` and request `"service":"mock"`. The mock accepts all five types including `sound` and echoes text for testing.
 
-Each Star has one slot by default. Set `--slots` to match backend capacity. Polaris polls direct workers every five seconds (`serve --poll-interval`), accepts 60 submissions per minute per key (`--rate-limit`) and expires queued requests after one hour (`--queue-timeout`). Polaris schedules cleanup of terminal tasks after 30 days. Updated Stars remove content after confirmed delivery. Deduplication records and unacknowledged terminal jobs expire after seven days. A network partition can cause a second execution on another node. Polaris commits at most one result per task. Use `target_star` to restrict the task to a particular trusted machine.
+Each Star has one slot by default. Set `--slots` to match backend capacity. Polaris polls direct workers every five seconds (`serve --poll-interval`) and expires queued requests after one hour (`--queue-timeout`). Polaris schedules cleanup of terminal tasks after 30 days. Updated Stars remove content after confirmed delivery. Deduplication records and unacknowledged terminal jobs expire after seven days. A network partition can cause a second execution on another node. Polaris commits at most one result per task. Use `target_star` to restrict the task to a particular trusted machine.
+
+### What happens if a client sends 1,000 prompts?
+
+With an empty queue and no free Stars, a standard user gets ten accepted requests and 990 HTTP 429 responses. Other users can still submit within the organization and queue limits. The defaults are 30 accepted requests per minute per key (`serve --rate-limit`), ten waiting and two in flight per user. These defaults also apply to existing accounts after upgrade. Choose a larger profile for existing batch clients before resuming submissions.
+
+```sh
+./polaris.py users update CLIENT_ID --profile premium
+./polaris.py organizations list
+./polaris.py organizations report
+```
+
+Organizations start private. Existing accounts and unassigned Stars share one organization called `default`. Set up separate organizations before inviting another team. [Configure a three-Star reserve and a one-Star partner](docs/sharing.md#three-stars-and-a-partner-with-one) or [offer a local Star to the federation](docs/sharing.md#offer-a-local-star-without-moving-its-local-queue). Compute credits are simulated and have no effect on access.
 
 ## Manage users and statistics
 

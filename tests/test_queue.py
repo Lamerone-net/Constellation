@@ -176,6 +176,101 @@ def test_pairing_binding_limits_and_revoke(fleet):
     request(api, "POST", "/v1/worker/poll", token, {}, 401)
 
 
+def test_two_queue_outbound_worker(fleet):
+    partner_root = fleet.path / "partner"
+    partner_root.mkdir()
+    partner = Fleet(partner_root)
+    stop = Event()
+    threads = []
+
+    class Poller:
+        def __init__(self, api, token):
+            self.api, self.token = api, token
+
+        def post(self, action, data):
+            assert action == "poll"
+            return request(self.api, "POST", "/v1/worker/poll", self.token, data)
+
+    try:
+        with pull_node(fleet) as worker:
+            worker.jobs.loan_delay = 0
+            try:
+                for network, scope in ((fleet, ""), (partner, "guest")):
+                    queue = network.central().tasks
+                    token = hashlib.sha256(scope.encode()).hexdigest()
+                    digest = hashlib.sha256(token.encode()).hexdigest()
+                    with queue.changed, queue.db:
+                        queue.db.execute("INSERT INTO workers(star_id,digest) VALUES('dual',?)", (digest,))
+                    thread = Thread(target=star.outbound_loop,
+                                    args=(worker, Poller(network.api, token), stop, True, scope), daemon=True)
+                    thread.start()
+                    threads.append(thread)
+                shared = partner.submit("partner text")
+                assert partner.read(shared, 12)["output"]["text"] == "partner text"
+                local = fleet.submit("private text")
+                assert fleet.read(local, 12)["output"]["text"] == "private text"
+                request(partner.api, "GET", local, partner.client, expected=404)
+                request(fleet.api, "GET", shared, fleet.client, expected=404)
+                def erased():
+                    with worker.jobs.lock:
+                        return not worker.jobs.db.execute("SELECT 1 FROM jobs WHERE output IS NOT NULL").fetchone()
+                until(erased)
+            finally:
+                stop.set()
+                for thread in threads:
+                    thread.join(3)
+    finally:
+        for server in partner.servers.copy():
+            partner.stop(server)
+
+
+
+def test_idle_lending_scopes_and_local_veto(fleet):
+    api = fleet.central()
+    token = "c" * 64
+    pair_test_worker(fleet, token)
+    request(api, "POST", "/v1/worker/confirm", token, {"code": "11223344"})
+    with pull_node(fleet) as worker:
+        jobs = worker.jobs
+        jobs.loan_delay = 0
+        scope = "secondary"
+        assert star.worker_inventory(worker, scope)["slots_busy"] == 1
+        assert poll_worker(fleet, worker, token, {"check_backlog": True})["backlog"] is False
+        path = fleet.submit(target_star="outbound")
+        reply = poll_worker(fleet, worker, token, {"check_backlog": True})
+        assert reply["command"] == "execute" or reply["backlog"]
+        request(api, "DELETE", path, fleet.client)
+        data = {"task_id": str(uuid4()), "service": "mock", "prompt": "secondary"}
+        with pytest.raises(star.RequestError, match="local_capacity_reserved"):
+            jobs.submit(data, scope)
+        jobs.local_clear_until = time.monotonic() + 4
+        assert star.worker_inventory(worker, scope)["slots_busy"] == 0
+        job = star.worker_update(worker, {"command": "execute", "job": data}, scope)["reports"][0]
+        job_id = job["job_id"]
+        assert jobs.submit(data, scope)["job_id"] == job_id
+        assert not star.worker_inventory(worker)["jobs"]
+        assert not jobs.list_jobs({})
+        with pytest.raises(star.RequestError, match="task_conflict"):
+            jobs.submit(data)
+        with pytest.raises(star.RequestError, match="job_not_found"):
+            jobs.get(job_id, cancel=True)
+        assert not star.worker_update(worker, {"command": "unload", "command_id": "test"}, scope)["success"]
+        watch = {"command": "idle", "watch": [job]}
+        assert star.worker_update(worker, watch)["reports"][0]["status"] == "missing"
+        until(lambda: jobs.get(job_id, cancel=False, scope=scope)["status"] == "completed")
+        jobs.acknowledge(data["task_id"], job_id)
+        assert star.worker_update(worker, watch, scope)["reports"][0]["output"]["text"] == "secondary"
+        jobs.acknowledge(data["task_id"], job_id, scope)
+        assert jobs.get(job_id, cancel=False, scope=scope)["output"] is None
+        local = jobs.submit({**data, "task_id": str(uuid4())})
+        assert star.worker_update(worker, {"command": "idle", "watch": [local]}, scope)["reports"][0]["status"] == "missing"
+        assert not star.worker_inventory(worker, scope)["jobs"]
+        with pytest.raises(star.RequestError, match="local_capacity_reserved"):
+            jobs.submit({**data, "task_id": str(uuid4())}, scope)
+        until(lambda: jobs.busy == 0)
+
+
+
 def test_pull_and_push_replay_and_reconnect(fleet):
     fleet.node("legacy")
     api = fleet.central()
@@ -579,7 +674,137 @@ def test_lost_star_and_restart(fleet):
     assert request(restarted, "GET", JOBS + "/" + job, "internal")["error"]["code"] == "star_restarted"
 
 
+def test_flood_limits_and_priority(fleet):
+    fleet.node(delay=None)
+    api = fleet.central()
+    queue = api.tasks
+    user = queue.authenticate("Bearer " + fleet.client)["client_id"]
+
+    def attempt(_):
+        try:
+            queue.submit(user, {"prompt": "burst", "priority": 9})
+            return "accepted"
+        except polaris.ApiError as exc:
+            assert exc.status == 429
+            return exc.code
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert Counter(pool.map(attempt, range(1000))) == {"accepted": 10, "user_queue_limit_exceeded": 990}
+    with queue.changed:
+        assert queue.db.execute("SELECT max(priority) FROM tasks").fetchone()[0] == 5
+        assert polaris.get_user(queue.db, user)["requests_used"] == 10
+    other = fleet.cli("users", "create", "--profile", "guest", "--name", "second", "--role", "admin")
+    assert other["max_priority"] == 3 and other["max_running"] == 1
+    request(api, "POST", PROMPTS, other["api_key"], {"prompt": "my turn"}, 202)
+    fleet.cli("organizations", "set", "default", "--max-pending", "11")
+    assert request(api, "POST", PROMPTS, other["api_key"], {"prompt": "blocked"}, 429) == {
+        "error": "organization_queue_limit_exceeded"}
+    request(api, "GET", "/v1/organizations", fleet.client, expected=403)
+    assert request(api, "GET", "/v1/organizations", "admin")["organizations"][0]["max_pending"] == 11
+
+
+def test_purge_does_not_reset_rate_window(fleet):
+    fleet.node(delay=None)
+    api = fleet.central(rate_limit=1)
+    path = fleet.submit()
+    request(api, "DELETE", path, fleet.client)
+    request(api, "DELETE", path + "?purge=true", fleet.client)
+    assert request(api, "POST", PROMPTS, fleet.client, {"prompt": "another"}, 429)["error"] == "rate_limit_exceeded"
+
+
+def test_owner_first_and_compute_receipts(fleet):
+    fleet.node("spark", delay=.25)
+    fleet.cli("organizations", "set", "partner")
+    guest = fleet.cli("users", "create", "--name", "partner", "--org-id", "partner")
+    fleet.cli("organizations", "assign", "spark", "default", "--rate-milli", "1500")
+    api = fleet.central()
+    def borrow():
+        task = request(api, "POST", PROMPTS, guest["api_key"], {"prompt": "guest", "priority": 9}, 202)
+        return PROMPTS + "/" + task["uuid"]
+
+    first = borrow()
+    time.sleep(.15)
+    assert fleet.read(fleet.submit("owner"), 4)["status"] == "completed"
+    assert request(api, "GET", first, guest["api_key"])["status"] == "queued"
+    fleet.cli("organizations", "set", "default", "--sharing", "idle", "--idle-seconds", "0",
+              "--max-external-seconds", "9")
+    until(lambda: request(api, "GET", first, guest["api_key"])["status"] == "running")
+    second = borrow()
+    owner = fleet.submit("next", priority=0)
+    done = request(api, "GET", first + "?wait=4", guest["api_key"])
+    own = fleet.read(owner, 4)
+    last = request(api, "GET", second + "?wait=4", guest["api_key"])
+    assert done["datetime_end"] <= own["datetime_start"] <= own["datetime_end"] <= last["datetime_start"]
+    report = request(api, "GET", "/v1/compute", "admin")
+    assert report["mode"] == "simulation"
+    balances = {r["org_id"]: r["balance_cc"] for r in report["accounts"]}
+    assert balances["default"] == -balances["partner"] > 0
+    assert report["benchmarks"][0]["samples"] == 4
+    with api.tasks.changed, api.tasks.db as db:
+        row = db.execute("SELECT * FROM tasks WHERE uuid=?", (done["uuid"],)).fetchone()
+        assert row["budget_s"] == 9
+        polaris.record_usage(db, row["uuid"], "completed", row["output"], row["datetime_end"])
+        assert polaris.compute_report(db) == report
+
+
+def test_daily_budget_anomalies_and_donations(fleet):
+    fleet.node(delay=None)
+    user = fleet.cli("users", "create", "--name", "metered", "--daily-seconds", "1")
+    q = fleet.central().tasks
+    with q.changed:
+        polaris.configure_org(q.db, "provider", {"sharing": "donation"})
+        for donated, reported in [(1, 200), (0, 100000000)]:
+            tid = q.submit(user["client_id"], {"prompt": "private"})["uuid"]
+            with q.db:
+                q.db.execute("""UPDATE tasks SET dispatched_at='2000-01-01T00:00:00+00:00',
+                    star_id='first',provider_org='provider',budget_s=1,donated=? WHERE uuid=?""", (donated, tid))
+                q.finish(tid, "completed", output=json.dumps({"timing": {"inference_ms": reported}}))
+            q.detail(user["client_id"], tid, 0, False, True, True)
+        with pytest.raises(polaris.ApiError, match="daily_compute_limit_exceeded"):
+            q.submit(user["client_id"], {"prompt": "extra"})
+        report = polaris.compute_report(q.db)
+        assert all(r["balance_cc"] == 0 for r in report["accounts"])
+        assert report["accounts"][1]["provided_ms"] == 200
+        assert report["benchmarks"][0]["anomalies"] == 1
+        assert "private" not in json.dumps(report)
+
+
+
+def test_reserved_capacity_and_weighted_order(fleet):
+    api = fleet.central()
+    q = api.tasks
+    with q.changed:
+        polaris.configure_org(q.db, "sparks", {"sharing": "reserved", "reserved_stars": 2, "idle_seconds": 60})
+        polaris.configure_org(q.db, "asus", {"sharing": "idle", "max_borrowed_stars": 3})
+        nodes = [polaris.Star(str(i), HOST, 8000 + i, "http") for i in range(4)]
+        for node in nodes:
+            polaris.update_registry(fleet.registry, node.star_id, node)
+            polaris.set_owner(q.db, fleet.registry, node.star_id, "asus" if node == nodes[-1] else "sparks", 1000, False)
+        q.snapshot = {node: {"slots_total": 1, "status": "ready"} for node in nodes}
+        row = dict(org_id="asus", client_id="a", weight=2, type="llm", max_running=4, daily_seconds=0,
+                   model=None, target_star=None, timeout_s=600, priority=5, max_priority=5,
+                   uuid="one", created_at=polaris.utc_now())
+        assert polaris.FairRound(q).placement(row, "0") is None
+        q.idle_since = {node.star_id: time.monotonic() - 61 for node in nodes}
+        state = polaris.FairRound(q)
+        assert state.placement(row, "0") == (120, 5000, 1000)
+        assert state.placement({**row, "type": "video"}, "1") is None
+        state.reserve(row, "0", "sparks", 5000, 1000, 120)
+        assert state.placement(row, "1") is None
+        assert state.placement(row, "3") == (600, 5000, 1000)
+        assert state.placement({**row, "max_running": 1}, "3") is None
+        assert state.placement({**row, "daily_seconds": 60}, "3") is None
+        assert state.order({**row, "client_id": "b", "priority": 0}) < state.order(row)
+        state.charge("asus", "b", "llm", 6000)
+        assert state.order({**row, "client_id": "b", "weight": 4}) < state.order(row)
+        assert state.order({**row, "type": "video"}) < state.order(row)
+        assert state.order({**row, "priority": 0, "created_at": "2020-01-01T00:00:00+00:00"}) < state.order(row)
+        polaris.set_owner(q.db, fleet.registry, "3", "asus", 1000, True)
+        assert polaris.FairRound(q).placement({**row, "org_id": "sparks"}, "3") is None
+
+
 def test_hundred_tasks(fleet, monkeypatch):
+    fleet.cli("users", "update", fleet.keys("list")["clients"][0]["client_id"], "--profile", "professional")
     nodes = [fleet.node(str(i), delay=0.15, slots=2) for i in range(3)]
     # Measure slot usage at the worker. Delivery removes per-job start times.
     timings = {node: [] for node in nodes}
@@ -725,6 +950,7 @@ def test_engine_catalog_and_control_guards(fleet, monkeypatch):
 
 
 def test_mixed_queue_with_model_switches(fleet, monkeypatch):
+    fleet.cli("users", "update", fleet.keys("list")["clients"][0]["client_id"], "--profile", "premium")
     workflow = {"1": {"inputs": {"text": "template"}}, "2": {"inputs": {"unet_name": "video.safetensors"}}}
     (fleet.path / "video.json").write_text(json.dumps(workflow))
     config = fleet.path / "engines.json"

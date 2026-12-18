@@ -1,8 +1,8 @@
 # Constellation — Project specification
 
 > Reference for developers and AI agents implementing the system.
-> Specification version 0.13 (draft), dated 2026-12-18.
-> The deployed queue uses the static registry and polling described in [the architecture](docs/architecture.md). Registration, heartbeats, completion events, node draining and aggregate info remain planned.
+> Specification version 0.14 (draft), dated 2026-12-18.
+> The deployed scheduler supports outbound workers and a legacy address registry. See [architecture](docs/architecture.md), [federation](docs/federation.md) and [compute sharing](docs/sharing.md).
 
 ---
 
@@ -184,7 +184,7 @@ The `job_completed` event reduces retrieval latency. Polaris also polls in-progr
 | `model` | str \| null | If null, the Star uses the service's default model. |
 | `input` | JSON | Chat `messages` or a text `prompt`. |
 | `params` | JSON | `temperature`, `max_tokens`, `top_p`, `stop`, `seed`… |
-| `priority` | int | 0–9, default 5. Higher values run first. |
+| `priority` | int | 0–9, default 5. Capped at the user's maximum and used within fair scheduling (§8). |
 | `metadata` | JSON | Free-form data for the client. |
 | `target_star` | str \| null | Optional constraint to a specific Star. |
 | `attempts` | int | Number of dispatches. |
@@ -328,6 +328,8 @@ Pass the optional `wait=<seconds>` parameter (maximum 60) to long-poll. The serv
 
 #### Administration
 
+Admin users can inspect `GET /v1/organizations` (policies and explicit Star assignments) and `GET /v1/compute` (simulated balances, supplied and received compute, runtime and anomaly counts). Configure policies with `organizations set`, `organizations assign` and the user API. The user API accepts `org_id`, `weight`, `max_pending`, `max_running`, `max_priority` and `daily_seconds`. User creation defaults to the standard profile in organization `default`. See [policy fields, limits and examples](docs/sharing.md).
+
 These routes require the bearer key of an active `admin` user or the bootstrap `POLARIS_ADMIN_TOKEN`. Missing or revoked keys return 401. Insufficient privileges and access outside the configured window return 403.
 
 | Route | Behavior |
@@ -376,6 +378,8 @@ The operator starts `polaris.py stars pair`. For up to 180 seconds Polaris accep
 After fingerprint verification the operator issues an eight-digit one-time code. Star submits `{"code":"12345678"}` and authenticates with its new bearer token. Only a token matching the pending digest can confirm the pairing. The code expires after 60 seconds or three incorrect attempts. A successful response contains `star_id` and `status: paired`. Polaris stores the digest and Star writes its private `pairing.json`.
 
 #### `POST /v1/worker/poll`
+
+In optional idle sharing mode the primary worker request uses `wait: false` and `check_backlog: true`. An idle reply adds a boolean `backlog` covering untargeted work and tasks for that Star. A secondary inventory uses `lend_only: true`, `loan_timeout` in seconds and a single offered slot. Each pairing sees only its own reports. A missing or stale primary clearance stops new loans.
 
 Authenticate using the individual Star bearer token. The request includes `inventory` in the same format as §6 status, optional `reports` with task and job IDs, and optional `ack` and `success` for a control command. Idle calls wait up to 25 seconds. Set `wait` to false for an immediate response. A worker is suspect after 30 seconds and offline after 60 seconds without contact. Each active assignment has a 90-second renewable lease, subject to the task timeout.
 
@@ -529,12 +533,12 @@ Enable and configure adapters in the Star configuration file (§10.2).
 
 The scheduler runs in an asynchronous loop. A new task, a heartbeat with available slots, a completed job, or a 1-second timer wakes it.
 
-Process queued tasks by **descending priority**, then in **FIFO** order (`created_at`).
+Apply the [fair scheduling policy](docs/sharing.md). Try owner work first. Within each pass rank tasks by the last hour of compute divided by organization weight, then user weight within the organization, then class weight within the user. Charge active reservations before each comparison. Class weights are 50 for language, 30 for vision and image, and 20 for sound and video. Break ties with capped priority plus one point per full minute waiting, then creation time and UUID. Recompute the ranking after assigning a slot. Only the owner can initiate an engine switch.
 
 1. Filter for **compatible** Stars. A candidate has `state == online`, offers a healthy service and the requested model (or no particular model was requested), and matches `target_star` when specified.
 2. Keep Stars with **free slots** (`slots_busy < slots_total`).
 3. Select a Star using the configured strategy (§8.2).
-4. Send `POST /v1/jobs`. On success, mark the task `dispatched` and increment local `slots_busy` to reserve capacity until the next heartbeat.
+4. Persist the pending assignment, provider, rate, estimate and execution budget. Deliver the job on the next outbound poll or through direct `POST /v1/jobs`. Mark the task `dispatched` after acknowledgement.
 5. When no compatible Star has a free slot, leave the task queued and continue to the next task. This prevents head-of-line blocking across services.
 
 ### 8.2 Node selection strategy
@@ -591,7 +595,7 @@ python polaris.py stats
 
 ### 9.3 Other measures
 
-- Per-key rate limiting for task creation, configurable with a default of 60 requests per minute.
+- Per-key admission defaults to 30 requests per minute, 10 queued and 2 in flight. Per organization the defaults are 300 per minute, 100 queued and 32 in flight. Reject excess admissions with 429 and a `Retry-After` hint. Preserve counters when the client purges a task.
 - A payload size limit of 1 MB by default.
 - Prompts and results can contain sensitive data. Log metadata such as IDs, sizes, and timings. An explicit debug flag can enable content logging when needed.
 - Periodic cleanup of terminal Polaris tasks after 30 days. Remove Star content on confirmed delivery. Keep only the IDs, status and finish time for deduplication. Clean up remaining terminal records after seven days.
@@ -867,6 +871,7 @@ with httpx.Client(base_url=POLARIS, headers=HEADERS, verify="ca.crt") as c:
 | 0.11 | 2026-12-18 | Outbound HTTPS pairing, individual worker tokens, long polling, assignment leases and mixed legacy fleets. |
 | 0.12 | 2026-12-18 | Confidentiality notice, durable delivery receipts, worker content removal and inline media for managed presets. |
 | 0.13 | 2026-12-18 | PostgreSQL migration, independent local and federated visibility, member invitations, synchronous replication checks, failover and idempotent submissions. See [federation contract](docs/federation.md). |
+| 0.14 | 2026-12-18 | Admission limits, weighted scheduling, organization ownership, opt-in idle sharing, privacy boundaries, measured compute and simulated credits. See [sharing contract](docs/sharing.md). |
 | 0.8 | 2026-12-18 | User management, roles, time windows, cumulative request limits, admin registry updates and usage statistics. |
 | 0.7 | 2026-12-18 | Persistent queue and jobs, UUID and timestamp aliases, typed requests, automatic first-free routing, polling and individual client keys. |
 | 0.6 | 2026-12-11 | Polaris-managed certificate authority and one-time HTTPS enrollment for Stars. |

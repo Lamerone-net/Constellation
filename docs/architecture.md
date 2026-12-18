@@ -79,12 +79,16 @@ The worker sends inventory and job reports over `POST /v1/worker/poll`. The resp
 ### Shared scheduler and direct transport
 
 1. The client posts a prompt or chat messages to `/v1/prompts`. Polaris validates the request and commits it before returning HTTP 202. The task UUID appears as both `uuid` and `task_id`.
-2. Polaris scans queued tasks by descending priority and then arrival time. It checks the requested type, service, model, optional target and available capacity before ranking workers. A blocked task leaves other tasks eligible. The default limits are 10,000 waiting tasks and 60 submissions per client per minute.
+2. Polaris attempts owner placements before considering idle loans. It scores organization, user and workload class by recent weighted compute, then uses capped priority and waiting time. It checks type, service, model, target and capacity before ranking workers. A blocked task leaves other tasks eligible. Default limits are 10,000 waiting tasks globally, 100 per organization and ten per user. Standard users can submit 30 times per rolling minute and occupy two slots.
 3. Before sending `POST /v1/jobs`, Polaris records a pending assignment. The Star returns its own `job_id` and keeps the original task UUID. A unique constraint on that UUID makes repeated submissions to the same worker idempotent while its record exists. Polaris counts each accepted assignment once, including across restarts.
 4. The worker stores `accepted`, then `running`, then a terminal state. Chat jobs use non-streaming `/v1/chat/completions` and ComfyUI jobs use `/prompt` followed by `/history/{prompt_id}`. The worker records inference time and reported usage. The optional mock runs locally with a configurable delay.
 5. Polaris polls `GET /v1/jobs/{job_id}` every five seconds by default. It checks both IDs and commits the result and `completed` state in one transaction. `GET /v1/prompts/{uuid}?wait=30&include_raw=false` waits up to 30 seconds for a terminal state and omits the native response. The maximum wait is 60 seconds. Client polling never triggers a new inference.
 
 ## Users and access control
+
+The [sharing policy](sharing.md) applies independently in local and shared databases. The admission transaction records the task's organization, rolling counters and lifetime usage together. Scheduling includes pending deliveries and active assignments in concurrency and estimated cost. The terminal transaction writes one measurement per task and adjusts simulated balances together. Prompt deletion leaves separate, short-lived accounting records. Balances never affect dispatch.
+
+A Star with an optional secondary pairing runs two authenticated outbound loops. Each filters job reads, cancellation, delivery and cleanup by pairing. The Star serializes execution admission against the same physical capacity. Only a recent empty primary backlog allows secondary work. The secondary connection has no engine control. Both connections still share one machine and one inference engine.
 
 Polaris stores a user's role, access window, total request limit and cumulative usage next to the key digest. The local CLI and authenticated admin endpoints share the same validation and database operations. The roles are `user` and `admin`. Named administrators may submit their own prompts and inspect all tasks. The bootstrap admin token grants administration and cross-user reads. Each client can cancel its own work.
 

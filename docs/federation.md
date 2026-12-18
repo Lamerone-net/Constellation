@@ -86,7 +86,9 @@ Local remains the default. Shared accounts and Star pairings are independent of 
 ./polaris.py --federated stars pair
 ```
 
-On the worker run `./star.py --pair --federated`. Verify the fingerprint and approve the list of trusted HTTPS endpoints. Restart Star. A failed connection or server-side error rotates to the next approved endpoint. Authentication failures do not trigger credential forwarding. Reconfigure the approved list after membership changes. Each Star belongs to one queue at a time.
+On a dedicated worker run `./star.py --pair --federated`. Verify the fingerprint and approve the list of trusted HTTPS endpoints. Restart Star. A failed connection or server-side error rotates to the next approved endpoint. Authentication failures do not trigger credential forwarding. Reconfigure the approved list after membership changes.
+
+To keep an existing local pairing, follow the [idle lending instructions](sharing.md#offer-a-local-star-without-moving-its-local-queue) instead. Assign shared users and Stars to their respective organizations. All gateways enforce the same stored organization policies. Upgrade all gateways before enabling lending and use consistent server rate and queue limits across them.
 
 Federated users receive keys beginning with `fed.`. Use `visibility: federated` in the JSON body. Local keys cannot submit shared tasks. Use an `Idempotency-Key` unique per logical request and repeat it for network retries. Reusing the key with a different payload returns 409. Keys are scoped by client and expire with task deletion. Keep the key and returned UUID on the client.
 
