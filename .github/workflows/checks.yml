@@ -24,6 +24,7 @@ jobs:
           python -m pip install pytest 'psycopg[binary]==3.3.10'
           TEST_POSTGRES=1 python -m pytest -q tests/test_postgres.py
       - name: Verify the standalone Docker installer
+        if: ${{ !cancelled() }}
         run: |
           prefix=$(mktemp -d)
           sh install.sh polaris --from . --dir "$prefix" --no-service --init
@@ -32,6 +33,7 @@ jobs:
           "$prefix/polaris.py" users list | grep example
           docker compose -p "constellation-$(head -c 8 "$prefix/polaris.id")" -f "$prefix/postgres.compose.yaml" down
       - name: Rehearse database election and replica recovery
+        if: ${{ !cancelled() }}
         working-directory: deploy/federation
         run: |
           export PATRONI_SUPERUSER_PASSWORD=$(openssl rand -hex 32)

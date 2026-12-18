@@ -64,8 +64,17 @@ def cluster(tmp_path_factory):
     active = set()
 
     def start(name):
-        run("pg_ctl", "-D", root / name, "-o", f"-p {ports[name]} -h 127.0.0.1",
-            "-l", root / (name + ".log"), "-w", "start")
+        # Debian's default socket directory is writable only by the system PostgreSQL account.
+        options = f"-p {ports[name]} -h 127.0.0.1"
+        if os.name != "nt":
+            options += f" -k '{root}'"
+        logfile = root / (name + ".log")
+        try:
+            run("pg_ctl", "-D", root / name, "-o", options, "-l", logfile, "-w", "start")
+        except subprocess.CalledProcessError:
+            if logfile.exists():
+                print(logfile.read_text(errors="replace")[-2000:].replace(password, "[redacted]"))
+            raise
         active.add(name)
 
     def stop(name):
