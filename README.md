@@ -4,6 +4,10 @@
 
 Constellation gives clients one REST API for running inference across local machines. Submit a prompt, get a UUID, and use it to check progress or retrieve the result.
 
+**Watch Constellation in action** · 3 min 40 sec · English narration and captions
+
+https://github.com/user-attachments/assets/646e21b0-eebd-41a1-9baa-b123319f4095
+
 > **Confidentiality and responsible use.** Operators must keep prompts, documents and results confidential. Only use Stars whose owners you trust. Administrators can modify a server to copy content. Star owners are responsible for their systems and users are responsible for selecting the service and submitting authorized data. Read the [privacy notice](PRIVACY.md) before sending any material. It is also available in summary via `GET /v1/privacy`, `./polaris.py privacy` and `./star.py --privacy`.
 
 **Polaris** uses PostgreSQL for new interactive installations and supports existing SQLite queues. Each **Star** runs on a compute node, reports its capabilities and executes jobs. Both programs ship as single Python files for Python 3.11+. Star uses the standard library. PostgreSQL support uses Psycopg 3.
